@@ -177,14 +177,41 @@ const std::array<int, 7> possibleAngles = {30, 45, 60, 75, 90, 135, 180};
 const std::array<int, 4> possibleAdvances = {200, 250, 300, 350};
 enum possibleDirections { TURN_POS = 0, MOVE_FORWARD, TURN_NEG };
 
-// Filtro de saltos bruscos al actualizar la pose: un salto de mas de 500mm o de
-// mas de 179° entre lecturas se descarta por misread de la camara. Tras tres
-// rechazos seguidos se acepta igual, porque a esa altura el que esta mal es el
-// modelo interno y hay que re-sincronizar con la camara.
-const float max_pose_jump = 500;
-const float max_angle_jump = 179;
-const int max_pose_jump_rejections = 3;
-int poseJumpRejections = 0;
+// Filtro de plausibilidad fisica de la pose que manda la camara.
+//
+// Antes era un umbral fijo —500mm y 179°— sin mirar cuanto tiempo habia pasado
+// entre lecturas, y eso esta mal por los dos lados: con POSE a 20Hz un misread
+// de 400mm entre dos cuadros de 50ms pasaba limpio (el robot habria tenido que
+// ir a 8 m/s), y despues de una oclusion de 15s habria rechazado un avance
+// perfectamente legitimo. Lo imposible no es "moverse mucho", es moverse mas
+// rapido de lo que el robot puede.
+//
+// El tope sale de la maquina: maxSpeed son ~122 mm/s (baseSpeed*5) y un giro en
+// el sitio ronda los 140 °/s. Los margenes cubren la dispersion de calibracion
+// entre robots (el PPR varia ~8%) y el jitter del ArUco, que a dt chico domina:
+// 16mm de temblor en 50ms parecen 320 mm/s.
+//
+// Medido sobre los reenganches del 13-08: los misreads implicaban de 180 a 650
+// mm/s, contra un maximo real de 122. Ver Base/herramientas/analyze_logs.py --ekf.
+// El margen aditivo NO es cosmético: a dt corto es el que manda. Entre dos
+// cuadros consecutivos (50ms) el término de velocidad aporta 8mm, así que quien
+// decide es el margen, y ahí lo que se mide no es movimiento sino la cola del
+// jitter del ArUco. Replayando las 99323 poses del 13-08: con 40mm el gate
+// rechazaba el 2.06% y un tercio de esos rechazos quedaba a menos de 1.2× del
+// límite —o sea, discutibles—; con 60mm cae al 1.19% y sigue atrapando los
+// saltos gruesos. Sobre-rechazar cuesta 50ms en el camino de POSE (llega otra
+// enseguida) pero 1.5s en el de REQUEST_POSITION, que espera el timeout.
+const float plausible_speed_mms = 160.0;   // mm/s — maxSpeed + 30%
+const float plausible_turn_dps  = 200.0;   // °/s  — giro en el sitio + 40%
+const float pose_jitter_mm      = 60.0;
+const float pose_jitter_deg     = 30.0;
+// Si lo imposible persiste mas de esto, el que esta mal es el modelo interno
+// (robot movido a mano, cambio de origen) y hay que re-sincronizar. Va por
+// TIEMPO y no por cantidad de rechazos: a 20Hz, tres rechazos son 150ms y la
+// camara ni alcanza a recuperarse.
+const unsigned long max_pose_reject_ms = 1000;
+unsigned long poseRejectSinceMs = 0;
+unsigned long lastPoseAcceptMs = 0;
 
 // IMU
 const float conversionFactor = 8192.0;
@@ -462,6 +489,7 @@ void setupIMU();
 void SaveIMUBias(biasStore* store);
 void LeerYaw();
 void EkfTick();
+bool AcceptCameraPose(float newX, float newY, float newAngle);
 bool MatchColor(const char *target, uint16_t r, uint16_t g, uint16_t b,
                 uint16_t c);
 void SearchEvadeAndResume();

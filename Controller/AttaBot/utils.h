@@ -765,7 +765,7 @@ struct EKFState {
     // declarada (distancia de Mahalanobis, 3 g.d.l.) se descarta como misread de
     // la cámara. Pero tras MAX_GATE_REJECTS seguidos el que está mal es el
     // filtro, no la cámara, y se re-ancla: sin esa salida el gate se convierte
-    // en la trampa que ya conocemos de max_pose_jump, ignorando para siempre.
+    // en la trampa del filtro de pose, ignorando para siempre.
     static constexpr float GATE_CHI2      = 25.0f;
     static constexpr int   MAX_GATE_REJECTS = 3;
     int gateRejects = 0;

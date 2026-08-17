@@ -190,41 +190,69 @@ void HandleKalmanPID(const std::array<String, 6> &arguments) {
   SendMessage(robots["Base"], "Filtro de kalman modificado");
 }
 
+// ¿Pudo el robot llegar ahí desde donde la cámara lo vio por última vez?
+//
+// Lo decide la física, no un umbral fijo: el desplazamiento admisible crece con
+// el tiempo transcurrido desde la ÚLTIMA POSE ACEPTADA, porque eso es lo que el
+// robot tuvo para moverse. Una pose que exige ir más rápido que `maxSpeed` es un
+// misread del marcador, y esos existen: en el 13-08 hubo dos por sesión, con
+// saltos de hasta 995mm — el peor "error del EKF" de ese día era en realidad
+// este, la cámara.
+//
+// Lo usan los DOS caminos de pose. Antes el filtro vivía dentro de HandlePose,
+// así que POSITION_RESPONSE lo esquivaba por completo.
+bool AcceptCameraPose(float newX, float newY, float newAngle) {
+  unsigned long nowMs = millis();
+
+  if (lastPoseAcceptMs != 0 && (robotPose.x != 0 || robotPose.y != 0)) {
+    float dtS = (nowMs - lastPoseAcceptMs) * 0.001f;
+    float maxDist = plausible_speed_mms * dtS + pose_jitter_mm;
+    float maxTurn = plausible_turn_dps * dtS + pose_jitter_deg;
+
+    float deltaX = newX - robotPose.x;
+    float deltaY = newY - robotPose.y;
+    float distanceJump = sqrt(deltaX * deltaX + deltaY * deltaY);
+    float angleDiff = NormalizeAngle(newAngle - robotPose.angle);
+
+    if (distanceJump > maxDist || fabs(angleDiff) > maxTurn) {
+      if (poseRejectSinceMs == 0) poseRejectSinceMs = nowMs;
+
+      if (nowMs - poseRejectSinceMs < max_pose_reject_ms) {
+        char buffer[170];
+        snprintf(buffer, sizeof(buffer),
+                 "WARNING: pose imposible. %.0fmm y %.0f° en %.2fs (tope "
+                 "%.0fmm/%.0f°, = %.0fmm/s). Ignorada.",
+                 distanceJump, angleDiff, dtS, maxDist, maxTurn,
+                 dtS > 0 ? distanceJump / dtS : 0.0f);
+        SendMessage(robots["Base"], buffer);
+        MessageDebugf("DEBUG: -1, ID: %s, %s", robotID.c_str(), buffer);
+        return false;
+      }
+
+      // Persistió más de un segundo: ya no es un misread suelto, es que la pose
+      // interna quedó obsoleta. Re-sincronizar en vez de ignorar para siempre.
+      char buffer[140];
+      snprintf(buffer, sizeof(buffer),
+               "WARNING: pose imposible sostenida %.1fs — re-sincronizando con "
+               "la cámara.", (nowMs - poseRejectSinceMs) * 0.001f);
+      SendMessage(robots["Base"], buffer);
+      MessageDebugf("DEBUG: -1, ID: %s, %s", robotID.c_str(), buffer);
+    }
+  }
+
+  poseRejectSinceMs = 0;
+  lastPoseAcceptMs = nowMs;
+  return true;
+}
+
   // POSE
 void HandlePose(const std::array<String, 6> &arguments) {
   float newX = arguments[1].toFloat();
   float newY = arguments[2].toFloat();
   float newAngle = arguments[3].toFloat();
 
-  if (robotPose.x != 0 || robotPose.y != 0) {
-    float deltaX = newX - robotPose.x;
-    float deltaY = newY - robotPose.y;
-    float distanceJump = sqrt(deltaX * deltaX + deltaY * deltaY);
+  if (!AcceptCameraPose(newX, newY, newAngle)) return;
 
-    float angleDiff = NormalizeAngle(newAngle - robotPose.angle);
-
-    if (distanceJump > max_pose_jump || abs(angleDiff) > max_angle_jump) {
-      // Saltos consistentes = la pose interna quedó obsoleta (robot movido a
-      // mano, cambio de origen). Tras varios rechazos seguidos, re-sincronizar
-      // con la cámara en vez de quedar atrapado ignorando para siempre.
-      poseJumpRejections++;
-      if (poseJumpRejections < max_pose_jump_rejections) {
-        char buffer[150];
-        snprintf(buffer, sizeof(buffer),
-                 "WARNING: Salto brusco detectado. ΔPos=%.1fmm, ΔAng=%.1f°. "
-                 "Ignorando actualización (%d/%d).",
-                 distanceJump, angleDiff, poseJumpRejections,
-                 max_pose_jump_rejections);
-        MessageDebugf("DEBUG: -1, ID: %s, %s", robotID.c_str(), buffer);
-        return;
-      }
-      MessageDebugf("DEBUG: -1, ID: %s, WARNING: %d saltos consecutivos — "
-                    "re-sincronizando pose con la cámara.",
-                    robotID.c_str(), poseJumpRejections);
-    }
-  }
-
-  poseJumpRejections = 0;
   robotPose.x = newX;
   robotPose.y = newY;
   robotPose.angle = newAngle;
@@ -242,8 +270,8 @@ void HandlePose(const std::array<String, 6> &arguments) {
   // cuesta poco en posicion) y explotaba en RANDOMW, que es traslacion continua:
   // p95 de 291mm durante MEET contra 2699mm durante la caminata aleatoria.
   //
-  // Se llama DESPUES del filtro de saltos, asi que una pose rechazada por salto
-  // tampoco entra al EKF. Y UpdateAruco ya trae su compuerta de Mahalanobis, que
+  // Se llama DESPUES del filtro de plausibilidad, asi que una pose que el robot
+  // no pudo alcanzar tampoco entra al EKF. Y UpdateAruco trae su Mahalanobis, que
   // descarta lo incoherente y re-inicializa tras MAX_GATE_REJECTS seguidos: dos
   // capas de rechazo, no una. Sin inicializar, la primera llamada hace el Init,
   // que es mejor que esperar al primer REQUEST_POSITION.
@@ -548,9 +576,21 @@ void HandlePositionResponse(const std::array<String, 6> &arguments) {
                   robotID.c_str());
     return;
   }
-  robotPose.x = arguments[1].toFloat();
-  robotPose.y = arguments[2].toFloat();
-  robotPose.angle = arguments[3].toFloat();
+  float newX = arguments[1].toFloat();
+  float newY = arguments[2].toFloat();
+  float newAngle = arguments[3].toFloat();
+
+  // Mismo filtro que el camino de POSE: una pose que el robot no pudo alcanzar
+  // es un misread. Se descarta y NO se cierra la solicitud a propósito: que
+  // venza el timeout de 1.5s es exactamente el camino que ya existe para "no
+  // tengo pose usable" (BLIND_NAV, o detenerse). Cerrarla acá haría que
+  // StateRequestPosition volviera a pedir en el acto, y con un misread
+  // persistente eso es una tormenta de pedidos a la Base.
+  if (!AcceptCameraPose(newX, newY, newAngle)) return;
+
+  robotPose.x = newX;
+  robotPose.y = newY;
+  robotPose.angle = newAngle;
   congregation.poseFresh = true;
 
   // Congregación VIRTUAL: no hay líder que difunda su pose, así que el
