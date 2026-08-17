@@ -748,9 +748,15 @@ void loop() {
       robots.find("Base") != robots.end() &&
       robots["Base"] != IPAddress(0, 0, 0, 0)) {
     lastEkfReport = millis();
-    char ekfBuf[64];
-    snprintf(ekfBuf, sizeof(ekfBuf), "EKF_POSE|%.1f|%.1f|%.1f", ekf.x, ekf.y,
-             ekf.AngleDeg());
+    // Se agregan σ y la distancia integrada desde la última corrección. Con eso
+    // el log dice cuánto CREE el filtro haberse movido, que es justo lo que no
+    // se podía distinguir desde afuera: un EKF que se queda quieto porque el
+    // robot no se movió y uno que se queda quieto porque no contó lo que anduvo
+    // se ven idénticos en la pose. Los campos van al final: la Base lee los
+    // tres primeros y los mensajes viejos siguen valiendo.
+    char ekfBuf[96];
+    snprintf(ekfBuf, sizeof(ekfBuf), "EKF_POSE|%.1f|%.1f|%.1f|%.0f|%.0f",
+             ekf.x, ekf.y, ekf.AngleDeg(), ekf.PosSigma(), ekf.accDist);
     SendMessage(robots["Base"], ekfBuf);
   }
 

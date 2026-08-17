@@ -493,6 +493,15 @@ struct ObstacleState {
 struct MovementMetrics {
     volatile int leftPulseCount = 0;
     volatile int rightPulseCount = 0;
+    // Odometría cruda para el EKF: los MISMOS pulsos, pero acumulados desde el
+    // arranque y sin que nadie los ponga en cero. Los de arriba son del lazo de
+    // control —se reinician entre instrucciones— y el EKF no puede depender de
+    // eso: lo que se resetea entre medio se pierde. Además `past*` sólo lo
+    // actualiza MoveDistanceByWheel, así que todo lo que mueva las ruedas con
+    // PWM crudo (la aproximación de SEARCH_OBJECT) era invisible para el filtro.
+    // 32 bits alcanzan para ~500 km antes de dar la vuelta.
+    volatile long odoLeft = 0;
+    volatile long odoRight = 0;
     int pastLeftPulseCount = 0;
     int pastRightPulseCount = 0;
     float currentLeftSpeed = 0.0;

@@ -24,14 +24,16 @@ void ResetPID() {
 void EkfTick() {
   static bool yawInit = false;
   static float prevYaw = 0;
-  static float prevAvgPulses = 0;
-  static unsigned long prevResetEpoch = 0;
+  static long prevOdoLeft = 0;
+  static long prevOdoRight = 0;
   static unsigned long prevTickMs = 0;
 
   unsigned long nowMs = millis();
   if (!yawInit) {
     prevYaw = yaw;
     prevTickMs = nowMs;
+    prevOdoLeft = movement.odoLeft;
+    prevOdoRight = movement.odoRight;
     yawInit = true;
     return;
   }
@@ -48,24 +50,33 @@ void EkfTick() {
 
   // Los encoders son de cuadratura CON SIGNO (la ISR suma o resta segun la
   // transicion), asi que el delta de pulsos ya trae la direccion: retroceder da
-  // un delta negativo y hay que respetarlo tal cual. La unica discontinuidad
-  // real es ResetPID() poniendo los contadores en cero, y eso se detecta con el
-  // epoch, no por el signo. Inferirlo del signo hacia que cada tick de un
-  // REVERSE re-sumara el acumulado entero — y con el factor -1 encima, el
-  // retroceso entraba como avance: ~400mm fantasma por evasion.
-  float avg = (movement.pastLeftPulseCount + movement.pastRightPulseCount) / 2.0f;
-  if (movement.resetEpoch != prevResetEpoch) {
-    prevResetEpoch = movement.resetEpoch;
-    prevAvgPulses = 0.0f;
-  }
-
-  // En TURN las ruedas giran en sentidos opuestos: el promedio ya da ~0, pero se
-  // descarta explicitamente para que el ruido del giro no entre como traslacion.
-  float d = 0.0f;
-  if (state == MOVE || state == REVERSE) {
-    d = (avg - prevAvgPulses) * millimetersPerPulse;
-  }
-  prevAvgPulses = avg;
+  // un delta negativo y hay que respetarlo tal cual. Inferirlo del signo hacia
+  // que cada tick de un REVERSE re-sumara el acumulado entero — y con el factor
+  // -1 encima, el retroceso entraba como avance: ~400mm fantasma por evasion.
+  //
+  // Se leen los acumuladores CRUDOS (odoLeft/odoRight), no los del lazo de
+  // control. Antes esto tomaba movement.past*, que solo actualiza
+  // MoveDistanceByWheel y que ResetPID pone en cero entre instrucciones, y
+  // ademas descartaba el delta salvo en MOVE o REVERSE. Tres agujeros por los
+  // que se iba movimiento real:
+  //   - la cola de cada instruccion: lo andado entre el ultimo tick con
+  //     state==MOVE y el reset se descartaba, incluido lo que el robot avanza
+  //     por inercia despues de cortar los motores;
+  //   - SEARCH_APPROACH, que se acerca al objeto con ConfigureHBridge crudo y
+  //     nunca pasa por MoveDistanceByWheel: hasta 6s de avance invisibles;
+  //   - cualquier empujon o arrastre fuera de esos dos estados.
+  // Medido sobre los huecos de camara del 13-08, el filtro integraba una
+  // fraccion minima de lo que el robot recorrio (ver analyze_logs.py --ekf).
+  //
+  // Ya no hace falta el gate por estado: en un giro las ruedas van en sentidos
+  // opuestos, asi que el promedio de los dos deltas da ~0 por construccion, y lo
+  // que sobre es traslacion real del giro. Tampoco hace falta el epoch: estos
+  // contadores no los resetea nadie.
+  long odoL = movement.odoLeft, odoR = movement.odoRight;
+  float d = ((odoL - prevOdoLeft) + (odoR - prevOdoRight)) * 0.5f
+            * millimetersPerPulse;
+  prevOdoLeft = odoL;
+  prevOdoRight = odoR;
 
   ekf.Predict(d, dYaw * yawScale, dtS);
 }

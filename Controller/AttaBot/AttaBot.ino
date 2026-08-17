@@ -529,8 +529,10 @@ void IRAM_ATTR LeftWheelPulses() {
   int sum = (pastLeftEncoder << 2) | encoder;
   if (sum == 0b1101 || sum == 0b0100 || sum == 0b0010 || sum == 0b1011) {
     movement.leftPulseCount++;
+    movement.odoLeft++;
   } else if (sum == 0b1110 || sum == 0b0111 || sum == 0b0001 || sum == 0b1000) {
     movement.leftPulseCount--;
+    movement.odoLeft--;
   }
   pastLeftEncoder = encoder;
 }
@@ -543,8 +545,10 @@ void IRAM_ATTR RightWheelPulses() {
   int sum = (pastRightEncoder << 2) | encoder;
   if (sum == 0b1101 || sum == 0b0100 || sum == 0b0010 || sum == 0b1011) {
     movement.rightPulseCount++;
+    movement.odoRight++;
   } else if (sum == 0b1110 || sum == 0b0111 || sum == 0b0001 || sum == 0b1000) {
     movement.rightPulseCount--;
+    movement.odoRight--;
   }
   pastRightEncoder = encoder;
 }
