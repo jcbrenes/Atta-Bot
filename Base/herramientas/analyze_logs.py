@@ -1466,9 +1466,10 @@ def print_ir(tag, events, obstacles):
 
 # Velocidad sostenida máxima del robot. El firmware la limita a
 # `maxSpeed = baseSpeed * 5` ≈ 122 mm/s (`AttaBot.ino:117`), y las ventanas de 1 s
-# de los logs del 13-08 dan p99 = 129 mm/s. 200 deja margen de sobra para no
-# llamar "imposible" a un desplazamiento que sí pudo ocurrir.
-EKF_MAX_SPEED_MMS = 200.0
+# de los logs del 13-08 dan p99 = 129 mm/s. 130 es esa cota con un pelo de
+# margen: con 200 se colaban como "deriva del EKF" reenganches que exigían 180
+# mm/s, o sea kilómetro y medio por hora de un robot que no llega a la mitad.
+EKF_MAX_SPEED_MMS = 130.0
 # Temblor del ArUco entre cuadros con el robot quieto (scan_logs mide p90 ≈ 16 mm
 # por marker). Se suma al margen para no confundir jitter con salto.
 EKF_JITTER_MM = 30.0
