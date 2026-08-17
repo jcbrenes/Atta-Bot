@@ -676,9 +676,10 @@ struct ReactiveNav {
  * y cuando deja de contestar la navegación sigue con esta estimación en vez de
  * quedarse parada esperando (ver StateRequestPosition).
  *
- * Predict(d, dθ): propaga con odometría — d en mm de encoders, dθ en grados
- *   del gyro (ya escalado con yawScale). Llamar cada tick de lectura de IMU.
- *   d viene firmado: negativo al retroceder.
+ * Predict(d, dθ, dt): propaga con odometría — d en mm de encoders, dθ en grados
+ *   del gyro (ya escalado con yawScale), dt en segundos desde la llamada
+ *   anterior. Llamar cada tick de lectura de IMU. d viene firmado: negativo al
+ *   retroceder.
  * UpdateAruco(x, y, θ): corrige con la pose ArUco de POSITION_RESPONSE.
  *   La primera llamada inicializa el filtro. Descarta mediciones que no pasan
  *   el gate de Mahalanobis y se re-ancla si las rechaza MAX_GATE_REJECTS veces
@@ -725,15 +726,40 @@ struct EKFState {
     // el 21% del error y no alcanzaba a compensar la deriva. Los outliers gruesos
     // NO se cubren inflando R: para eso está el gate de Mahalanobis de
     // UpdateAruco, que además sabe re-anclarse.
-    // Q es provisional: la deriva de odometría medida en los logs viejos está
-    // contaminada por el bug del REVERSE, así que hay que re-medirla con
-    // `analyze_logs.py --ekf` sobre una sesión ya con el fix.
     static constexpr float R_POS_SIGMA   = 8.0f;    // mm — jitter ArUco medido
     static constexpr float R_ANG_SIGMA   = 4.0f;    // grados — jitter ArUco medido
-    static constexpr float Q_DIST_FRAC   = 0.08f;   // fracción de d por tick
-    static constexpr float Q_DIST_FLOOR  = 0.5f;    // mm por tick
-    static constexpr float Q_ANG_DRIFT   = 0.15f;   // grados por tick
-    static constexpr float Q_ANG_SCALE   = 0.02f;   // fracción de |dθ|
+
+    // Q: la incertidumbre crece con lo que el robot HIZO desde la última
+    // corrección —distancia, giro y tiempo—, no con cuántas veces se llamó a
+    // Predict. Antes se sumaba un término fijo por tick, y eso hacía que el
+    // filtro fuera MÁS confiado cuanto más rápido corriera el lazo: con el
+    // recorrido D repartido en N ticks la varianza sumada daba (0.08·D)²/N, o
+    // sea que a 50 Hz declaraba 8 mm de σ tras 1.5 s a ciegas cuando el error
+    // real de esos mismos tramos era de 60 a 400 mm.
+    //
+    // Calibrado el 2026-08-17 contra 786 huecos de cámara de las corridas del
+    // 13-08 (`analyze_logs.py --ekf`), separando los tres regímenes: quieto,
+    // recto y girando. Con estos valores el error real cae dentro de 2σ en el
+    // 95% de los huecos (95/95/100% por régimen).
+    //
+    // El término por grado NO es el error del gyro: es la traslación que el
+    // filtro no ve. En TURN se le pasa d=0 a propósito (las ruedas van en
+    // sentidos opuestos y el promedio de encoders da ~0), así que todo lo que el
+    // robot se corra mientras gira es invisible para la predicción — y girando
+    // es donde más se pierde.
+    //
+    // Re-medir con `analyze_logs.py --ekf` después de tocar odometría,
+    // calibración de PPR/yawScale o el lazo de los motores.
+    static constexpr float Q_POS_PER_MM     = 0.7f;   // mm de error por mm recorrido
+    static constexpr float Q_POS_PER_DEG    = 1.5f;   // mm por grado girado
+    static constexpr float Q_POS_PER_SQRT_S = 15.0f;  // mm/√s con el robot quieto
+    static constexpr float Q_ANG_PER_DEG    = 0.15f;  // grados por grado girado
+    static constexpr float Q_ANG_PER_MM     = 0.08f;  // grados por mm recorrido
+    static constexpr float Q_ANG_PER_SQRT_S = 6.0f;   // grados/√s con el robot quieto
+
+    // Lo hecho desde la última corrección. Son el estado que hace que Q no
+    // dependa del ritmo del lazo.
+    float accDist = 0, accTurn = 0, accTime = 0;
 
     // Gate de rechazo: una medición cuya innovación no cabe en la incertidumbre
     // declarada (distancia de Mahalanobis, 3 g.d.l.) se descarta como misread de
@@ -758,19 +784,43 @@ struct EKFState {
     void Reset() {
         initialized = false;
         gateRejects = 0;
+        ClearAccum();
     }
+
+    // Varianza acumulada desde la última corrección, en función de lo recorrido
+    // (mm), lo girado (grados) y lo esperado (s). Se evalúa antes y después de
+    // cada incremento y se suma la diferencia: así el resultado depende del
+    // recorrido y no de en cuántos pedazos se lo partió.
+    static float VarPos(float dist, float turn, float secs) {
+        float a = Q_POS_PER_MM * dist, b = Q_POS_PER_DEG * turn;
+        return a * a + b * b + Q_POS_PER_SQRT_S * Q_POS_PER_SQRT_S * secs;
+    }
+
+    static float VarAng(float dist, float turn, float secs) {
+        float a = (Q_ANG_PER_DEG * turn) * DEG_TO_RAD;
+        float b = (Q_ANG_PER_MM * dist) * DEG_TO_RAD;
+        float c = Q_ANG_PER_SQRT_S * DEG_TO_RAD;
+        return a * a + b * b + c * c * secs;
+    }
+
+    void ClearAccum() { accDist = accTurn = accTime = 0.0f; }
 
     void Init(float px, float py, float angleDeg) {
         x = px;  y = py;  th = WrapRad(angleDeg * DEG_TO_RAD);
         for (int i = 0; i < 3; i++)
             for (int j = 0; j < 3; j++) P[i][j] = 0;
-        P[0][0] = P[1][1] = R_POS_SIGMA * R_POS_SIGMA;
+        // Repartida entre los dos ejes, porque PosSigma() suma los dos: así lo
+        // que reporta recién corregido es R_POS_SIGMA y no R_POS_SIGMA·√2.
+        P[0][0] = P[1][1] = R_POS_SIGMA * R_POS_SIGMA * 0.5f;
         P[2][2] = (R_ANG_SIGMA * DEG_TO_RAD) * (R_ANG_SIGMA * DEG_TO_RAD);
         initialized = true;
         gateRejects = 0;
+        ClearAccum();
     }
 
-    void Predict(float d, float dthDeg) {
+    // dtS: segundos transcurridos desde la llamada anterior. Hace falta para que
+    // el término de tiempo signifique lo mismo corra el lazo a 50 Hz o a 20.
+    void Predict(float d, float dthDeg, float dtS) {
         if (!initialized) return;
         float dth = dthDeg * DEG_TO_RAD;
         float c = cosf(th), s = sinf(th);   // θ previo — también para F
@@ -783,13 +833,22 @@ struct EKFState {
         float FP[3][3], FPFt[3][3];
         Mat3Mult(F, P, FP);
         Mat3Mult(FP, Ft, FPFt);
-        float sd  = Q_DIST_FRAC * fabsf(d) + Q_DIST_FLOOR;
-        float sth = (Q_ANG_DRIFT + Q_ANG_SCALE * fabsf(dthDeg)) * DEG_TO_RAD;
         for (int i = 0; i < 3; i++)
             for (int j = 0; j < 3; j++) P[i][j] = FPFt[i][j];
-        P[0][0] += sd * sd;
-        P[1][1] += sd * sd;
-        P[2][2] += sth * sth;
+
+        float pos0 = VarPos(accDist, accTurn, accTime);
+        float ang0 = VarAng(accDist, accTurn, accTime);
+        accDist += fabsf(d);
+        accTurn += fabsf(dthDeg);
+        accTime += (dtS > 0.0f ? dtS : 0.0f);
+        float dPos = VarPos(accDist, accTurn, accTime) - pos0;
+        float dAng = VarAng(accDist, accTurn, accTime) - ang0;
+
+        // La mitad a cada eje: PosSigma() es la σ radial, que es la que se
+        // compara contra un error medido con hypot().
+        P[0][0] += 0.5f * dPos;
+        P[1][1] += 0.5f * dPos;
+        P[2][2] += dAng;
     }
 
     float UpdateAruco(float zx, float zy, float zthDeg) {
@@ -839,6 +898,9 @@ struct EKFState {
         for (int i = 0; i < 3; i++)
             for (int j = 0; j < 3; j++)
                 P[i][j] = 0.5f * (newP[i][j] + newP[j][i]);
+
+        // Corregido: lo hecho a ciegas ya está pagado y el conteo vuelve a cero.
+        ClearAccum();
 
         if (!IsHealthy()) Init(zx, zy, zthDeg);
         return innov;

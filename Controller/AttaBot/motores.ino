@@ -26,12 +26,20 @@ void EkfTick() {
   static float prevYaw = 0;
   static float prevAvgPulses = 0;
   static unsigned long prevResetEpoch = 0;
+  static unsigned long prevTickMs = 0;
 
+  unsigned long nowMs = millis();
   if (!yawInit) {
     prevYaw = yaw;
+    prevTickMs = nowMs;
     yawInit = true;
     return;
   }
+
+  // El intervalo real, no el nominal: el lazo no siempre llega a tiempo y el
+  // termino de tiempo de Q tiene que medir segundos, no llamadas.
+  float dtS = (nowMs - prevTickMs) * 0.001f;
+  prevTickMs = nowMs;
 
   float dYaw = yaw - prevYaw;
   if (dYaw >  180.0f) dYaw -= 360.0f;
@@ -59,7 +67,7 @@ void EkfTick() {
   }
   prevAvgPulses = avg;
 
-  ekf.Predict(d, dYaw * yawScale);
+  ekf.Predict(d, dYaw * yawScale, dtS);
 }
 
 // Clasifica una lectura RGBC del APDS9960 contra un color objetivo. Un canal
