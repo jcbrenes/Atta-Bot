@@ -11,6 +11,8 @@
                 "origin_x_mm": -1257.7,
                 "origin_y_mm": -341.6,
                 "reference_marker_id": "0",
+                "_comment_origin_offset": "Posicion del marker de referencia dentro del sistema de coordenadas publicado, en mm. Con [0,0] el marker ES el origen. Sirve para poder ponerlo donde la camara lo ve mejor (cerca del centro optico) sin mover el (0,0) del escenario: ahi se pone la distancia medida con cinta desde la esquina que se quiera llamar (0,0) hasta el marker.",
+                "origin_offset_mm": [0, 0],
                 "camera_controls": {
                         "focus": 0,
                         "exposure": 250

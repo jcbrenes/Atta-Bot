@@ -569,9 +569,11 @@ class Base(object):
         # volver a detectar sobre el mismo frame (ver detectArucoMarkers).
         self._lastCorners = ()
         self._lastIds = None
+        self._markerSidePx = None         # lado aparente medio, ver cameraFovMm
         # Ancla del origen — ver _anchorOrigin. Vive acá y no en el cargador de
         # configuración porque recalibrateOrigin la toca desde la GUI, que
         # también existe en modo simulación.
+        self.originOffsetX = self.originOffsetY = 0.0
         self._originAnchor = None     # (x, y) mm crudos del marker de referencia
         self._originHist = []         # [(t, x, y)] aceptadas, ventana originWindowS
         self._originOffHist = []      # [(t, x, y)] rechazadas seguidas
@@ -620,9 +622,29 @@ class Base(object):
 
 
     def cameraFovMm(self):
-        """Recorte observable por la cámara, en mm: (ancho, alto). Ver arenaMm()."""
-        return (self.cameraResolution[1] * self.mmPixel,
-                self.cameraResolution[0] * self.mmPixel)
+        """Recorte observable por la cámara, en mm: (ancho, alto). Ver arenaMm().
+
+        La escala sale de los markers que se están viendo (tamaño físico sobre
+        lado aparente), no de la constante `mmPixel` del JSON. Esa constante se
+        midió a mano una vez y quedó en 39/23 = 1.70 mm/px, contra los 2.61 mm/px
+        que dan los markers de 100mm a 38.3px — reporta el 65% de la escala real.
+        Y como el resto del sistema trabaja en la escala de los markers,
+        `cameraFovMm` devolvía un recorte de 2131x1156mm cuando la cámara ve
+        ~3284x1782. Se notaba: en las corridas del 13-08 los robots recorren
+        1603mm en Y, más de lo que ese FOV admite, así que el aviso de 'destino
+        fuera del FOV' saltaba sobre destinos perfectamente visibles. `mmPixel`
+        queda de respaldo para antes del primer marker y para el modo simulación.
+
+        Se usa el recorte real (`roi`) y no la resolución de captura: el frame
+        que se procesa ya viene cortado por getOptimalNewCameraMatrix.
+        """
+        mmpx = self.mmPixel
+        if self._markerSidePx:
+            mmpx = self.markerSizeMm / self._markerSidePx
+        if self.roi is not None:
+            _, _, w, h = self.roi
+            return (w * mmpx, h * mmpx)
+        return (self.cameraResolution[1] * mmpx, self.cameraResolution[0] * mmpx)
 
 
     def warnIfOutsideFov(self, instruction):
@@ -869,6 +891,12 @@ class Base(object):
                 angle_deg = round(float(np.degrees(angle_rad) % 360), 1)
             rawPositions[str(marker_id)] = self._medianGate(
                 str(marker_id), raw_x, raw_y, angle_deg)
+            # Escala real de la imagen, medida sobre los markers en vez de
+            # declarada a mano: mm/px = tamaño físico / lado aparente. Es la
+            # misma razón con la que solvePnP resuelve las poses, así que el FOV
+            # y las coordenadas quedan en la misma escala por construcción.
+            self._markerSidePx = (side if self._markerSidePx is None
+                                  else 0.98 * self._markerSidePx + 0.02 * side)
 
         # Paso 2: si hay marker de referencia visible, anclar origen a él
         if self.referenceMarkerId and self.referenceMarkerId in rawPositions:
@@ -878,10 +906,11 @@ class Base(object):
         # Paso 3: calcular poses relativas al origen
         for marker_id_str, (raw_x, raw_y, angle_deg) in rawPositions.items():
             if marker_id_str == self.referenceMarkerId:
-                detectedPoses[marker_id_str] = (0.0, 0.0, angle_deg)
+                detectedPoses[marker_id_str] = (self.originOffsetX,
+                                                self.originOffsetY, angle_deg)
                 continue
-            x_mm = round(raw_x - self.originXmm, 1)
-            y_mm = round(raw_y - self.originYmm, 1)
+            x_mm = round(raw_x - self.originXmm + self.originOffsetX, 1)
+            y_mm = round(raw_y - self.originYmm + self.originOffsetY, 1)
             # Aplicar offset de ángulo por robot (compensa marker montado rotado)
             offset = 0.0
             if marker_id_str in self.robots:
@@ -1395,6 +1424,17 @@ class Base(object):
         # se acepta como lectura del MISMO marker quieto (medido: σ≈39mm sobre el
         # eje del arrastre, p95 de salto entre cuadros 90mm); el resync es cuánto
         # tiene que sostenerse una desviación para creer que lo movieron.
+        # Dónde cae el marker de referencia DENTRO del sistema de coordenadas que
+        # se publica. Con [0,0] el marker es el origen, que es como estuvo
+        # siempre. Existe porque las dos cosas son independientes y conviene
+        # separarlas: ópticamente el marker quiere estar cerca del centro del
+        # cuadro (el arrastre del origen crece con la distancia al eje óptico,
+        # ver _anchorOrigin), pero el (0,0) del escenario quiere estar en una
+        # esquina, porque el firmware y la Base validan destinos, slots de
+        # formación y saltos de dispersión contra 0..arenaWidth / 0..arenaHeight.
+        # Se mide una vez con cinta desde la esquina que se llame (0,0).
+        off = configuration.get('origin_offset_mm', [0, 0])
+        self.originOffsetX, self.originOffsetY = float(off[0]), float(off[1])
         self.originWindowS = float(configuration.get('origin_window_s', 5.0))
         self.originJumpMm = float(configuration.get('origin_jump_mm', 60.0))
         self.originResyncS = float(configuration.get('origin_resync_s', 5.0))
