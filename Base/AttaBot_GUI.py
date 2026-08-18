@@ -536,8 +536,7 @@ class AttaBotGUI(QMainWindow):
 
     def _quickSend(self, cmd):
         if cmd == '__ORIGIN__':
-            self.base.recalibrateOrigin()
-            self.logSignal.emit('[ORIGIN] Origen recalibrado')
+            self.base.recalibrateOrigin()   # el aviso lo emite la Base
             return
         destino, instruccion = self._separarDestino(cmd)
         self._dispatch(destino, instruccion)

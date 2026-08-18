@@ -569,6 +569,12 @@ class Base(object):
         # volver a detectar sobre el mismo frame (ver detectArucoMarkers).
         self._lastCorners = ()
         self._lastIds = None
+        # Ancla del origen — ver _anchorOrigin. Vive acá y no en el cargador de
+        # configuración porque recalibrateOrigin la toca desde la GUI, que
+        # también existe en modo simulación.
+        self._originAnchor = None     # (x, y) mm crudos del marker de referencia
+        self._originHist = []         # [(t, x, y)] aceptadas, ventana originWindowS
+        self._originOffHist = []      # [(t, x, y)] rechazadas seguidas
         self.bigCircleRadius = 10         # radio visual en el resultsFrame (px)
         self.cellSizeMm = 50.0            # tamaño de celda del mapa de cobertura en mm
         self.coverageGrid = None          # grilla de cobertura: -1=libre, else robot_id
@@ -683,6 +689,109 @@ class Base(object):
             abs((a - b + 180.0) % 360.0 - 180.0) for b in angs))
         return (sorted(xs)[1], sorted(ys)[1], angMed)
 
+    def _anchorOrigin(self, refX, refY):
+        """Ancla el origen del escenario al marker de referencia, con memoria.
+
+        El origen se recalculaba desde cero en CADA cuadro, y eso resultó ser la
+        mayor fuente de error del sistema de visión. La posición 3D de un marker
+        sale de solvePnP: (X, Y) = Z·(pixel − centro)/f. La profundidad Z de un
+        cuadrado de 38px es el eje mal condicionado del problema — medido sobre
+        el video del 13-08 (sesión 12-52, 1990 detecciones), las esquinas del
+        marker 0 tienen σ=0.7px y su Z oscila σ=106mm con un rango de 489mm,
+        mientras que los markers de los robots, más limpios, se quedan en
+        σ=29-50mm con σ=0.2-0.3px de esquina. Como X e Y son proporcionales a Z, correlación −1.000 medida,
+        ese temblor de profundidad **arrastra el origen** a lo largo de la recta
+        que une la cámara con el marker.
+
+        Y como todas las poses se publican relativas al origen, el arrastre
+        aparece en los logs como TODOS los robots moviéndose juntos, la misma
+        distancia y en la misma dirección, sin que ninguno se haya movido: 547
+        episodios de ≥40mm en 9 sesiones, con la dirección clavada en 27° (σ de
+        1.5° entre sesiones de dos días distintos), que es exactamente el rumbo
+        del marker 0 visto desde la cámara. Eso es lo que veníamos anotando como
+        deriva del EKF.
+
+        La cura es no volver a derivar el origen de una sola lectura ruidosa: el
+        marker de referencia está clavado al piso, así que su posición verdadera
+        es constante y se puede promediar. El ancla es la mediana de las lecturas
+        aceptadas en una ventana, y una lectura que se aleja más de
+        `originJumpMm` no la mueve. Corriendo esto sobre las mismas 1990
+        lecturas, el salto del origen entre cuadros baja de p95 66mm / máx 131mm
+        a p95 1.0mm / máx 38mm, sin re-anclajes falsos. Lo que NO arregla es la
+        excursión lenta de Z (decenas de segundos): el ancla la sigue, y queda
+        como un corrimiento uniforme y lento del marco — mucho menos dañino que
+        un salto, porque no se confunde con movimiento de un robot.
+
+        Con una excepción que importa, porque en la práctica el marker SÍ se
+        mueve: si alguien lo levanta y lo pone en otro lado, las lecturas nuevas
+        quedan desviadas de forma sostenida. Cuando eso dura `originResyncS`, el
+        marco cambió de verdad, hay que re-anclar ahí y **decirlo**, porque las
+        poses de antes y de después del re-anclaje están en marcos distintos y no
+        son comparables.
+        """
+        now = time.time()
+
+        if self._originAnchor is None:
+            self._originAnchor = (refX, refY)
+            self._originHist = [(now, refX, refY)]
+            self._originOffHist = []
+            self.originXmm, self.originYmm = round(refX, 1), round(refY, 1)
+            return
+
+        ax, ay = self._originAnchor
+        if math.hypot(refX - ax, refY - ay) > self.originJumpMm:
+            # Lectura implausible para un marker que no debería moverse: el ancla
+            # se congela. Si la desviación se sostiene, no era ruido.
+            self._originOffHist = [h for h in self._originOffHist
+                                   if now - h[0] <= self.originResyncS * 2]
+            self._originOffHist.append((now, refX, refY))
+            if now - self._originOffHist[0][0] < self.originResyncS:
+                return
+            xs = sorted(h[1] for h in self._originOffHist)
+            ys = sorted(h[2] for h in self._originOffHist)
+            nx, ny = xs[len(xs) // 2], ys[len(ys) // 2]
+            moved = math.hypot(nx - ax, ny - ay)
+            msg = (f'el marker de referencia {self.referenceMarkerId} se corrió '
+                   f'{moved:.0f}mm durante {self.originResyncS:.0f}s — se re-ancla '
+                   f'el origen. Las poses anteriores están en OTRO marco.')
+            self.log(f'⚠ [ORIGEN] {msg}')
+            if self._consoleLogWriter is not None:
+                self.addConcoleLog(round(now - self.startTime, 3), '-1', 'Base',
+                                   f'ORIGIN_RESYNC|{moved:.0f}|{nx:.1f}|{ny:.1f}')
+            self._originAnchor = (nx, ny)
+            self._originHist = [(now, nx, ny)]
+            self._originOffHist = []
+            self.originXmm, self.originYmm = round(nx, 1), round(ny, 1)
+            return
+
+        self._originOffHist = []
+        hist = [h for h in self._originHist if now - h[0] <= self.originWindowS]
+        hist.append((now, refX, refY))
+        self._originHist = hist
+        xs = sorted(h[1] for h in hist)
+        ys = sorted(h[2] for h in hist)
+        mx, my = xs[len(xs) // 2], ys[len(ys) // 2]
+        self._originAnchor = (mx, my)
+        self.originXmm, self.originYmm = round(mx, 1), round(my, 1)
+
+
+    def recalibrateOrigin(self):
+        """Tira el ancla: la próxima lectura del marker de referencia manda.
+
+        Es el camino explícito para cuando alguien mueve el marker a propósito.
+        `_anchorOrigin` termina dándose cuenta solo, pero tarda `originResyncS`
+        en convencerse — a propósito, porque esa demora es lo que lo hace inmune
+        al temblor. Con el botón no hay nada que deducir: se sabe que se movió.
+
+        El botón de la GUI ('Recalibrar origen') ya llamaba a este método y el
+        método no existía, así que hasta ahora tiraba AttributeError.
+        """
+        self._originAnchor = None
+        self._originHist = []
+        self._originOffHist = []
+        self.log(f'[ORIGEN] se re-ancla con la próxima lectura del marker '
+                 f'{self.referenceMarkerId}')
+
 
     def detectArucoMarkers(self, frame):
         """
@@ -764,8 +873,7 @@ class Base(object):
         # Paso 2: si hay marker de referencia visible, anclar origen a él
         if self.referenceMarkerId and self.referenceMarkerId in rawPositions:
             ref_x, ref_y, _ = rawPositions[self.referenceMarkerId]
-            self.originXmm = round(ref_x, 1)
-            self.originYmm = round(ref_y, 1)
+            self._anchorOrigin(ref_x, ref_y)
 
         # Paso 3: calcular poses relativas al origen
         for marker_id_str, (raw_x, raw_y, angle_deg) in rawPositions.items():
@@ -1282,6 +1390,14 @@ class Base(object):
         # Si está presente en el frame, el sistema lo usa como (0,0) automáticamente.
         ref = configuration.get('reference_marker_id', '')
         self.referenceMarkerId = str(ref) if ref != '' else None
+        # Anclaje del origen — ver _anchorOrigin. La ventana promedia el temblor
+        # de profundidad del marker de referencia; el salto es la cota de lo que
+        # se acepta como lectura del MISMO marker quieto (medido: σ≈39mm sobre el
+        # eje del arrastre, p95 de salto entre cuadros 90mm); el resync es cuánto
+        # tiene que sostenerse una desviación para creer que lo movieron.
+        self.originWindowS = float(configuration.get('origin_window_s', 5.0))
+        self.originJumpMm = float(configuration.get('origin_jump_mm', 60.0))
+        self.originResyncS = float(configuration.get('origin_resync_s', 5.0))
 
         # Radio visual para el resultsFrame (proporcional al tamaño del marker en px)
         self.bigCircleRadius = max(6, int((self.markerSizeMm / self.mmPixel) * 0.5))

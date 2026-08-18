@@ -1483,6 +1483,11 @@ EKF_MIN_GAP_S = 0.4
 EKF_MIN_MUESTRAS = 20
 EKF_BUCKETS = ((0.0, 0.1), (0.1, 0.5), (0.5, 1.0), (1.0, 2.0), (2.0, 5.0),
                (5.0, float('inf')))
+# Desplazamiento de MARCO: robots visibles que tienen que coincidir para creerlo,
+# y cuánto pueden diferir entre sí las flechas antes de que deje de ser un modo
+# común. Ver frame_shifts.
+MARCO_MIN_ROBOTS = 3
+MARCO_SPREAD_MM = 25.0
 
 
 def load_ekf_rows(path):
@@ -1514,7 +1519,58 @@ def load_ekf_rows(path):
     return rows
 
 
-def ekf_gaps(rows, min_gap=EKF_MIN_GAP_S):
+def frame_shifts(rows, min_robots=MARCO_MIN_ROBOTS, spread_mm=MARCO_SPREAD_MM):
+    """
+    Cuadros donde se movió el MARCO de coordenadas, no los robots.
+
+    Todas las poses se publican relativas al marker de referencia, y la Base lo
+    re-resolvía en cada cuadro desde una sola lectura de solvePnP. La
+    profundidad de un marker de ~38 px es el eje mal condicionado de ese
+    problema, y como (X, Y) = Z·(pixel − centro)/f, su temblor arrastra el origen
+    a lo largo de la recta cámara–marker. El efecto en el log es inconfundible:
+    TODOS los robots visibles se desplazan lo mismo, en la misma dirección, en el
+    mismo cuadro.
+
+    Eso no es error del EKF y no se puede seguir contando como tal: en las 9
+    sesiones reales de agosto hay 547 episodios de ≥40 mm, con la dirección
+    clavada en 27° ± 1.5°, que es el rumbo del marker de referencia visto desde
+    la cámara. La cura está en la Base (`_anchorOrigin`); esta función es para
+    poder releer los logs viejos sin cargarle al filtro lo que hizo el origen.
+
+    El criterio de "no pudieron ser los robots" es el mismo del resto del módulo:
+    un desplazamiento común mayor que el máximo físico en ese Δt. Y se exige que
+    las flechas coincidan entre sí (`spread_mm`), que es lo que separa un marco
+    corrido de una formación avanzando junta.
+    """
+    por_t = {}
+    for rid, rs in rows.items():
+        for r in rs:
+            por_t.setdefault(round(r['t'], 3), {})[rid] = (r['x'], r['y'])
+    ts = sorted(por_t)
+    out = []
+    for i in range(1, len(ts)):
+        t0, t1 = ts[i - 1], ts[i]
+        dt = t1 - t0
+        if not 0 < dt <= 1.0:
+            continue
+        comun = set(por_t[t0]) & set(por_t[t1])
+        if len(comun) < min_robots:
+            continue
+        d = [(por_t[t1][r][0] - por_t[t0][r][0],
+              por_t[t1][r][1] - por_t[t0][r][1]) for r in comun]
+        mx = sorted(v[0] for v in d)[len(d) // 2]
+        my = sorted(v[1] for v in d)[len(d) // 2]
+        disp = max(math.hypot(vx - mx, vy - my) for vx, vy in d)
+        mag = math.hypot(mx, my)
+        if disp > spread_mm or mag <= EKF_MAX_SPEED_MMS * dt + EKF_JITTER_MM:
+            continue
+        out.append({'ta': t0, 'tb': t1, 'dt': dt, 'dx': mx, 'dy': my,
+                    'mag': mag, 'dir': math.degrees(math.atan2(my, mx)) % 180.0,
+                    'n': len(comun)})
+    return out
+
+
+def ekf_gaps(rows, min_gap=EKF_MIN_GAP_S, shifts=None):
     """
     Un registro por hueco de cámara: cuánto duró, cuánto se movió la pose de
     cámara a través del hueco, y dónde creía estar el EKF al reenganchar.
@@ -1526,6 +1582,8 @@ def ekf_gaps(rows, min_gap=EKF_MIN_GAP_S):
       es en realidad el error de la cámara, y el filtro tenía razón.
     - **deriva del EKF**: la cámara se movió poco pero el filtro se fue.
     """
+    if shifts is None:
+        shifts = frame_shifts(rows)
     out = []
     for rid, rs in rows.items():
         for i in range(1, len(rs)):
@@ -1538,6 +1596,9 @@ def ekf_gaps(rows, min_gap=EKF_MIN_GAP_S):
             g = {'rid': rid, 'ta': rs[i - 1]['t'], 'tb': rs[i]['t'], 'dur': dur,
                  'salto': salto, 'posible': posible, 'camara': salto > posible,
                  'err': None, 'aerr': None}
+            # El marco se corrió mientras este robot estaba ciego: la pose de
+            # cámara del reenganche está en otro sistema que la del EKF.
+            g['marco'] = any(g['ta'] < sh['tb'] <= g['tb'] for sh in shifts)
             # Muestra del EKF tomada DENTRO del hueco: lazo abierto puro. Se
             # compara contra la pose de cámara del reenganche, que es la primera
             # verdad disponible después de la ceguera.
@@ -1578,7 +1639,7 @@ def ekf_compare_floor(rows, max_stale_s=0.3):
 
 def ekf_drift(rows, gaps, max_stale_s=0.3):
     """
-    [(Δt_sin_corregir, error_mm, error_ang, es_salto_de_camara)] por muestra.
+    [(Δt_sin_corregir, error_mm, error_ang, no_es_del_filtro)] por muestra.
 
     `Δt` es el tiempo que el EKF llevaba sin corrección **cuando se tomó la
     muestra**, no cuando se escribió la fila: la telemetría llega a 2 Hz y la
@@ -1587,6 +1648,28 @@ def ekf_drift(rows, gaps, max_stale_s=0.3):
     `max_stale_s` acota la otra mitad del problema: el error se mide contra la
     cámara de la fila, que es `age` más nueva que la muestra. El robot se movió
     en ese rato, y ese movimiento entra como piso de comparación.
+
+    La última bandera marca las muestras donde el que se equivocó fue el ArUco:
+    la cámara saltó en ese reenganche, así que el error no es del filtro.
+
+    Los corrimientos de MARCO (ver `frame_shifts`) se REPORTAN pero no se tocan
+    acá, y vale la pena decir por qué, porque las dos correcciones obvias se
+    probaron y las dos empeoran el número:
+
+    - **excluir** las muestras cuya ventana contiene un corrimiento se lleva 14
+      de las 49 muestras a ≥1.5 s del 13-08, y el p95 sube de 133 a 154 mm: el
+      criterio no tiene relación con el tamaño del error, así que sólo adelgaza
+      la estadística donde ya escaseaba;
+    - **descontar** el corrimiento acumulado tampoco sirve, porque no se puede
+      reconstruir desde el log. `frame_shifts` sólo ve los pasos que superan la
+      cota física; los regresos ocurren en pasos chicos que no se detectan, así
+      que la suma deriva. Comprobado con el marker fijo del 13-08: el neto
+      acumulado debería volver a ~0 y llega a 612 mm en la sesión de 853 s.
+
+    La corrección de verdad va en la Base — que sí tiene la lectura del marker de
+    referencia y puede anclarla (`_anchorOrigin`) — y aplica a los logs nuevos.
+    En los viejos, el corrimiento está adentro de estos números y la tabla 4 dice
+    cuánto pesa.
     """
     malos = [(g['ta'], g['tb'], g['rid']) for g in gaps if g['camara']]
     out = []
@@ -1656,8 +1739,31 @@ def print_ekf_drift_table(drift, max_stale_s, floor=()):
         print('    como piso: debajo de eso los números son movimiento, no error.')
     else:
         print('    muestra del EKF, así que parte del "error" es movimiento del robot.')
-    print('    Se excluyen los reenganches donde saltó la cámara (tabla 3): ahí el que se')
-    print('    equivoca es el ArUco, no el filtro.')
+    print('    Se excluyen las muestras donde saltó la cámara (tabla 3): ahí el que se')
+    print('    equivoca es el ArUco, no el filtro. Lo que se corrió el marco (tabla 4)')
+    print('    sigue adentro de estos números — no se puede descontar desde el log.')
+
+
+def print_marco(shifts, gaps_marco=()):
+    """Tabla 4: cuadros donde se corrió el origen, no los robots."""
+    print('\n[4] Marco de coordenadas — cuadros donde se movieron TODOS a la vez')
+    if not shifts:
+        print('    (ninguno: hacen falta ≥%d robots visibles en cuadros seguidos)'
+              % MARCO_MIN_ROBOTS)
+        return
+    mags = [sh['mag'] for sh in shifts]
+    dirs = sorted(sh['dir'] for sh in shifts)
+    print(f'    {len(shifts)} episodios · mediana {_median(mags):.0f} mm · '
+          f'máx {max(mags):.0f} mm · dirección mediana {dirs[len(dirs)//2]:.0f}° '
+          f'(mod 180)')
+    if gaps_marco:
+        print(f'    {len(gaps_marco)} reenganches de la tabla 3 caen sobre uno: ahí el '
+              '"error del EKF" es el del origen')
+    print('    Una dirección repetida es la firma del temblor de profundidad del marker de')
+    print('    referencia: (X,Y)=Z·(pixel−centro)/f, así que el error de Z arrastra el')
+    print('    origen por la recta cámara–marker y con él a todos los robots. La Base lo')
+    print('    ancla desde 2026-08-17 (_anchorOrigin); en logs anteriores esto está adentro')
+    print('    de los números del filtro y no se puede sacar (ver ekf_drift).')
 
 
 def print_ekf_verdict(drift, ambito):
@@ -1704,7 +1810,8 @@ def print_ekf(tag, rows, con_path=None, max_stale_s=0.3, show_mm=150.0):
     corrección, que es la situación para la que existe: la cámara perdió el
     marcador y el robot navega con lo que él cree.
     """
-    gaps = ekf_gaps(rows)
+    shifts = frame_shifts(rows)
+    gaps = ekf_gaps(rows, shifts=shifts)
     drift = ekf_drift(rows, gaps, max_stale_s)
     blind = load_blind_nav(con_path)
     if not drift:
@@ -1750,7 +1857,8 @@ def print_ekf(tag, rows, con_path=None, max_stale_s=0.3, show_mm=150.0):
         if not (g['camara'] or (g['err'] or 0) >= show_mm or bn):
             continue
         sig = f'{bn[-1][2]:.0f}' if bn else '—'
-        ver = 'salto de cámara' if g['camara'] else 'deriva del EKF'
+        ver = ('salto de cámara' if g['camara']
+               else 'marco corrido' if g['marco'] else 'deriva del EKF')
         mostrados += 1
         print(f'{"Atta_" + g["rid"]:>6} {g["dur"]:>8.2f} '
               f'{(g["err"] if g["err"] is not None else float("nan")):>7.0f} '
@@ -1765,6 +1873,7 @@ def print_ekf(tag, rows, con_path=None, max_stale_s=0.3, show_mm=150.0):
         print(f'    {sum(len(v) for v in blind.values())} BLIND_NAV: σ del filtro '
               f'entre {min(sigmas):.0f} y {max(sigmas):.0f} mm')
 
+    print_marco(shifts, [g for g in gaps if g['marco']])
     print_ekf_verdict(drift, 'esta corrida')
     return drift, floor
 
