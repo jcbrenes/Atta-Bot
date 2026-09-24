@@ -50,6 +50,13 @@ import comandos_schema as cs
 OLLAMA_URL = 'http://127.0.0.1:11434'
 MODELO = 'qwen3:1.7b'
 TIMEOUT_S = 120            # la primera llamada carga el modelo en la GPU
+# Con 4096 el caché KV ocupa 448 MB y en la MX250 (2 GB) quedaban 9 de 29 capas
+# en CPU. Con Webots corriendo, el CPU saturado bajó la generación de 21 a 3
+# tokens/s (latencia 3 s → 13 s). Los prompts rondan los 1000 tokens: 2048 sobra.
+NUM_CTX = 2048
+# Y aun así Ollama dejaba 5 capas afuera por estimar de más. Forzadas las 29
+# usa 1.4 de 2 GB y genera a 25 tokens/s con Webots corriendo (2-3 s por orden).
+NUM_GPU = 99
 
 # Subconjunto del esquema que ve el modelo. BASE.CONGREGATION y BASE.FORMATION
 # en lugar de sus pares del firmware: esos piden índice de seguidor, que el
@@ -59,8 +66,12 @@ HERRAMIENTAS = ('BASE.FORMATION', 'BASE.CONGREGATION', 'BASE.STATUS',
                 'SEARCH_OBJECT')
 
 # Argumentos que el modelo no debe tocar aunque existan en la firma: los
-# llenaba con valores inventados y el defecto del firmware es el correcto.
-OCULTOS = {'GT': {'segmento_mm'}, 'RANDOMW': {'segmento_mm'}}
+# llenaba con valores inventados y el defecto del firmware es el correcto. El
+# radio de MEET además lo confundía con las coordenadas: 'júntense en 1200,
+# 875' salía con radio=1200, y '1200 875' sin comas con x=875 y sin y (Webots,
+# 2026-09-23). La fórmula del firmware ya elige el radio según cuántos son.
+OCULTOS = {'GT': {'segmento_mm'}, 'RANDOMW': {'segmento_mm'},
+           'MEET': {'radio'}}
 
 # Argumentos que fija el agente y el modelo no ve. MEET es una maniobra de
 # grupo, y con 'destino' a la vista el modelo corría los argumentos un lugar:
@@ -258,7 +269,10 @@ def proponer(frase: str, ids: list[str],
 
     estado = []
     if arena:
-        estado.append(f'Arena: {arena[0]:.0f} x {arena[1]:.0f} mm.')
+        # El centro va calculado: 've al centro' salía como GT|2400|1750, las
+        # dimensiones copiadas en vez de divididas. Un 1.7B no hace esa cuenta.
+        estado.append(f'Arena: {arena[0]:.0f} x {arena[1]:.0f} mm, '
+                      f'centro en ({arena[0] / 2:.0f}, {arena[1] / 2:.0f}).')
     for rid in ids:
         p = (poses or {}).get(rid)
         estado.append(f'Robot {rid}: ' + (f'x={p[0]:.0f} y={p[1]:.0f} ángulo={p[2]:.0f}°'
@@ -266,7 +280,8 @@ def proponer(frase: str, ids: list[str],
     usuario = frase if not estado else f"{frase}\n\n[estado]\n" + '\n'.join(estado)
 
     cuerpo = {'model': modelo, 'stream': False, 'tools': herramientas_ollama(),
-              'options': {'temperature': 0, 'num_ctx': 4096},
+              'options': {'temperature': 0, 'num_ctx': NUM_CTX,
+                          'num_gpu': NUM_GPU},
               'messages': [{'role': 'system', 'content': _sistema(ids)},
                            {'role': 'user', 'content': usuario}]}
     # Sin pensar: con thinking genera cientos de tokens (~15 s) antes de una
@@ -294,6 +309,16 @@ def proponer(frase: str, ids: list[str],
         armado = _armar(llamada, frase, ids, arena, propuesta.avisos)
         if armado:
             propuesta.comandos.append(armado)
+    # Un ABORT_NAV DESPUÉS de una maniobra la cancela apenas sale. 'rompan el
+    # círculo y dispérsense' volvía como DISPERSE + ABORT_NAV, en ese orden, y
+    # en Webots los robots no se movieron (2026-09-23). Detener y después
+    # actuar es el único orden con sentido.
+    paradas = [c for c in propuesta.comandos if c[1] == 'ABORT_NAV']
+    if paradas and len(propuesta.comandos) > 1 and propuesta.comandos[0][1] != 'ABORT_NAV':
+        propuesta.comandos = paradas + [c for c in propuesta.comandos
+                                        if c[1] != 'ABORT_NAV']
+        propuesta.avisos.append('ABORT_NAV adelantado: después de la maniobra '
+                                'la habría cancelado')
     return propuesta
 
 
