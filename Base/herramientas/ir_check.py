@@ -62,12 +62,15 @@ THR_RE = re.compile(r'Thr:(\d+)')
 MASK_RE = re.compile(r'Mask:L(\d)-C(\d)-R(\d)')
 # Respuesta de COLOR_READ (comandos.ino) — lectura RGBC cruda del APDS9960.
 COLOR_RE = re.compile(r'COLOR: R=(\d+) G=(\d+) B=(\d+) C=(\d+)')
+# Si el robot tiene balance de blancos (COLOR_WB), la respuesta agrega los
+# canales ya divididos por lo que ese sensor lee sobre el patrón neutro.
+NORM_RE = re.compile(r'norm=([\d.]+)/([\d.]+)/([\d.]+)')
 
 # Proximidad a la que el firmware se detiene a leer color (SEARCH_PROX_NEAR en
 # AttaBot.ino). Calibrar a otra distancia mide una lectura que el robot nunca va
 # a tomar, así que el modo --color guía hasta este valor antes de muestrear.
 SEARCH_PROX_NEAR = 180
-# Factor de MatchColor() (motores.ino): `r > g * 3 / 2 && r > b * 3 / 2`.
+# COLOR_MATCH_K de MatchColor() (motores.ino): `rn > gn * k && rn > bn * k`.
 FW_COLOR_K = 1.5
 # Guard de MatchColor(): con el canal claro por debajo de esto la proporción
 # entre canales no significa nada y la lectura se descarta.
@@ -527,13 +530,35 @@ def _match_color(target, r, g, b, c, k=FW_COLOR_K):
     """Réplica de MatchColor() (motores.ino) para correr las lecturas medidas
     contra la regla REAL del firmware sin tener que flashear ni adivinar.
 
-    El firmware compara en enteros (`g * 3 / 2` trunca), por eso el int()."""
+    r, g, b tienen que llegar YA divididos por el balance de blancos si el robot
+    lo tiene (ver _normalizar): el firmware compara los canales normalizados, y
+    comparar los crudos daba otra matriz de confusión que la del robot. Compara
+    en float, como el firmware desde que existe COLOR_WB."""
     if c < FW_CLEAR_MIN:
         return False
     own, others = _channels(target, r, g, b)
     if own is None:
         return False
-    return all(own > int(o * k) for o in others)
+    return all(own > o * k for o in others)
+
+
+def _balance_blancos(observados):
+    """Divisores de COLOR_WB del robot, reconstruidos de sus propias lecturas.
+
+    COLOR_READ no informa los divisores, sino crudo y normalizado; el cociente
+    los devuelve. La mediana absorbe el redondeo a 2 decimales de 'norm='.
+    None si el robot no tiene balance de blancos (el firmware compara crudo)."""
+    if not observados:
+        return None
+    return tuple(_pct([o[i] for o in observados], 0.5) for i in range(3))
+
+
+def _normalizar(v, wb):
+    """(r, g, b) como los ve MatchColor: divididos por el balance, o crudos."""
+    r, g, b = v[:3]
+    if not wb:
+        return float(r), float(g), float(b)
+    return r / wb[0], g / wb[1], b / wb[2]
 
 
 def _channels(target, r, g, b):
@@ -585,12 +610,13 @@ def _position_with_prox(sock, target, port, prompt, secs):
     return prox
 
 
-def _sample_color(sock, target, port, n, label):
+def _sample_color(sock, target, port, n, label, wb_obs=None):
     """Dispara COLOR_READ hasta juntar n lecturas RGBC.
 
     Request/response en vez de sondeo libre como _sample_prox: HandleColorRead
     bloquea hasta 300ms esperando colorDataReady, así que mandar más rápido no
-    produce más datos. Devuelve None si el robot dice que no tiene el sensor."""
+    produce más datos. Devuelve None si el robot dice que no tiene el sensor.
+    Si la respuesta trae 'norm=', agrega a wb_obs los divisores que implica."""
     vals = []
     deadline = time.time() + n * 1.5 + 5
     while len(vals) < n and time.time() < deadline:
@@ -608,6 +634,12 @@ def _sample_color(sock, target, port, n, label):
             m = COLOR_RE.search(msg)
             if m:
                 vals.append(tuple(int(g) for g in m.groups()))
+                nm = NORM_RE.search(msg)
+                if nm is not None and wb_obs is not None:
+                    crudo = vals[-1][:3]
+                    norm = [float(x) for x in nm.groups()]
+                    if all(norm):
+                        wb_obs.append(tuple(c / n for c, n in zip(crudo, norm)))
                 break
         if vals:
             r, g, b, c = vals[-1]
@@ -633,13 +665,15 @@ def color_calibrate(sock, target, port, classes, samples, countdown):
     drain(sock)
 
     data = {}
+    wb_obs = []
     for name in classes:
         _position_with_prox(
             sock, target, port,
             f'\nPASO · {name.upper()} — poné el objeto {name} frente al sensor.',
             countdown)
         drain(sock)
-        vals = _sample_color(sock, target, port, samples, f'{name.upper():6s}')
+        vals = _sample_color(sock, target, port, samples, f'{name.upper():6s}',
+                             wb_obs)
         if vals is None:
             sys.exit('✗ El robot responde «APDS9960 no disponible»: el sensor no\n'
                      '  arrancó. Revisá el cableado I²C — el escaneo del setup debe\n'
@@ -657,16 +691,24 @@ def color_calibrate(sock, target, port, classes, samples, countdown):
         '\nPASO · FONDO — despejá el frente (o poné el piso/pared de la arena).',
         countdown)
     drain(sock)
-    fondo = _sample_color(sock, target, port, samples, 'FONDO ')
-    _color_report(data, fondo or [], classes)
+    fondo = _sample_color(sock, target, port, samples, 'FONDO ', wb_obs)
+    _color_report(data, fondo or [], classes, _balance_blancos(wb_obs))
 
 
-def _color_report(data, fondo, classes):
+def _color_report(data, fondo, classes, wb=None):
     print('\n═══ Lecturas ═══')
+    if wb:
+        print(f'  Balance de blancos del robot: R/{wb[0]:.0f} G/{wb[1]:.0f} '
+              f'B/{wb[2]:.0f} — la clasificación usa los canales normalizados,')
+        print('  como MatchColor. Las medianas de abajo siguen siendo crudas.')
+    else:
+        print('  ⚠ El robot NO tiene balance de blancos (COLOR_WB): el firmware '
+              'compara\n    crudo, y el sesgo de fábrica de cada sensor entra '
+              'entero en la regla.')
     for name in classes:
         vals = data[name]
         med = [_pct([v[i] for v in vals], 0.5) for i in range(4)]
-        disc = sorted(_discriminant(name, *v[:3]) for v in vals)
+        disc = sorted(_discriminant(name, *_normalizar(v, wb)) for v in vals)
         print(f'  {name.upper():6s} n={len(vals):3d}  mediana '
               f'R={med[0]:5d} G={med[1]:5d} B={med[2]:5d} C={med[3]:5d}')
         print(f'         k que la clasifica: peor={disc[0]:.2f}  '
@@ -694,8 +736,9 @@ def _color_report(data, fondo, classes):
     for name, vals in rows:
         counts = {c: 0 for c in classes}
         none = both = 0
-        for r, g, b, c in vals:
-            hits = [cl for cl in classes if _match_color(cl, r, g, b, c)]
+        for v in vals:
+            rn, gn, bn = _normalizar(v, wb)
+            hits = [cl for cl in classes if _match_color(cl, rn, gn, bn, v[3])]
             if len(hits) > 1:
                 both += 1
             elif hits:
@@ -727,9 +770,10 @@ def _color_report(data, fondo, classes):
             continue
         descartadas = len(data[name]) - len(vals)
         nota = f'  ({descartadas} descartadas por oscuras)' if descartadas else ''
-        peor = min(_discriminant(name, *v[:3]) for v in vals)
+        peor = min(_discriminant(name, *_normalizar(v, wb)) for v in vals)
         ajenas = [v for m in classes if m != name for v in validas[m]] + fondo_ok
-        cruce = max((_discriminant(name, *v[:3]) for v in ajenas), default=0.0)
+        cruce = max((_discriminant(name, *_normalizar(v, wb)) for v in ajenas),
+                    default=0.0)
         if cruce >= peor:
             print(f'  {name.upper():6s}: ✗ NO SEPARABLE — alguna lectura ajena '
                   f'({cruce:.2f}) parece más\n          {name} que la peor propia '
