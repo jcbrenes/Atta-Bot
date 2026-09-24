@@ -50,6 +50,11 @@ class Arg:
     requerido: bool = True
     opciones: tuple[str, ...] = ()
     ayuda: str = ''
+    # (mín, máx) para los numéricos cuyo valor absurdo el firmware aceptaría
+    # igual. Un DISPERSE|100 o un espaciado de 100mm no dan error: dan robots
+    # chocando. Lo propuso un modelo de lenguaje el 2026-09-23, y es justo el
+    # tipo de valor plausible que un humano también teclea sin pensar.
+    rango: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -63,7 +68,7 @@ class Cmd:
 
 
 def _i(n, req=True, ayuda=''): return Arg(n, 'int', req, (), ayuda)
-def _f(n, req=True, ayuda=''): return Arg(n, 'float', req, (), ayuda)
+def _f(n, req=True, ayuda='', rango=None): return Arg(n, 'float', req, (), ayuda, rango)
 def _s(n, req=True, ayuda=''): return Arg(n, 'str', req, (), ayuda)
 def _e(n, ops, req=True, ayuda=''): return Arg(n, 'enum', req, tuple(ops), ayuda)
 
@@ -91,10 +96,15 @@ SCHEMA: dict[str, Cmd] = {
 
     # --- navegación ---------------------------------------------------------
     'GT':     Cmd('robot', (_f('x'), _f('y'), _f('segmento_mm', req=False)),
-                  'Navega a un punto global evadiendo obstáculos.'),
-    'MEET':   Cmd('robot', (_f('x'), _f('y'), _f('radio', req=False)),
-                  'Va a un punto de encuentro; el radio fuerza la distancia de parada.'),
-    'ABORT_NAV': Cmd('robot', (), 'Cancela la navegación en curso.'),
+                  'Manda UN robot a un punto (x, y): ve a, anda a, lleva al. '
+                  'Navega evadiendo obstáculos.'),
+    # El firmware ignora EN SILENCIO un radio fuera de 150..600 y usa su fórmula.
+    'MEET':   Cmd('robot', (_f('x'), _f('y'), _f('radio', req=False,
+                                               rango=(150, 600))),
+                  'Reúne a VARIOS robots en un PUNTO (x, y): júntense en, '
+                  'encuéntrense en. Forman un anillo sin robot líder; el radio '
+                  'fuerza la distancia de parada.'),
+    'ABORT_NAV': Cmd('robot', (), 'Detiene al robot: cancela la navegación en curso.'),
 
     # --- enjambre -----------------------------------------------------------
     'CONGREGATION': Cmd('robot',
@@ -107,7 +117,7 @@ SCHEMA: dict[str, Cmd] = {
                       _f('eje_grados', req=False)),
                      'Toma su lugar en una figura alrededor del líder.'),
     'DISPERSE': Cmd('robot', (_f('separacion_mm', req=False,
-                                 ayuda='por defecto 600'),),
+                                 ayuda='por defecto 600', rango=(300, 1500)),),
                     'Se aleja hasta que el vecino más cercano esté a esa distancia.'),
     'CANCEL_CONGREGATION': Cmd('robot', (), 'Sale de congregación o formación.'),
 
@@ -170,15 +180,21 @@ SCHEMA: dict[str, Cmd] = {
     }),
 
     # --- comandos de la Base ------------------------------------------------
-    'BASE.STATUS':    Cmd('base', (), 'Resumen de robots conectados y sus poses.'),
+    'BASE.STATUS':    Cmd('base', (), 'Dice dónde están los robots: conectados y sus poses.'),
     'BASE.CALIBRATE': Cmd('base', (_s('robotID'),), 'Rutina de calibración de un robot.'),
-    'BASE.CONGREGATION': Cmd('base', (_s('liderID'), _f('espaciado_mm', req=False)),
+    # Piso de 250mm = MEET_SEP del firmware: 150mm de cuerpo más el error de pose.
+    'BASE.CONGREGATION': Cmd('base', (_s('liderID'), _f('espaciado_mm', req=False,
+                                                        rango=(250, 800))),
                              'Orquesta la congregación: asigna slots a todos.'),
     'BASE.FORMATION': Cmd('base', (_e('figura', ('linea', 'cuna', 'circulo')),
-                                   _s('liderID'), _f('espaciado_mm', req=False)),
+                                   _s('liderID'), _f('espaciado_mm', req=False,
+                                                     rango=(250, 800))),
                           'Orquesta una formación: valida límites y reparte slots.'),
     'BASE.OCCLUDE':   Cmd('base', (_f('segundos'),),
                           'Simula pérdida de marcador. Solo con --sim.'),
+    'BASE.AI':        Cmd('base', (_s('frase'),),
+                          'Propone un comando a partir de una orden en lenguaje natural.'),
+    'BASE.AI_OK':     Cmd('base', (), 'Envía el comando que propuso BASE.AI.'),
     'BASE.HELP':      Cmd('base', (_s('verbo', req=False),), 'Ayuda.'),
 }
 
@@ -202,9 +218,12 @@ def _valor_ok(arg: Arg, crudo: str) -> str | None:
         return None
     if arg.tipo == 'float':
         try:
-            float(crudo)
+            valor = float(crudo)
         except ValueError:
             return f"'{arg.nombre}' debe ser numérico, no '{crudo}'"
+        if arg.rango and not arg.rango[0] <= valor <= arg.rango[1]:
+            return (f"'{arg.nombre}' debe estar entre {arg.rango[0]:g} y "
+                    f"{arg.rango[1]:g}, no {crudo}")
         return None
     if arg.tipo == 'ip':
         partes = crudo.split('.')
@@ -313,6 +332,8 @@ def tool_schemas() -> list[dict[str, Any]]:
                 esquema: dict[str, Any] = {'type': _JSON_TIPO[arg.tipo]}
                 if arg.opciones:
                     esquema['enum'] = list(arg.opciones)
+                if arg.rango:
+                    esquema['minimum'], esquema['maximum'] = arg.rango
                 if arg.ayuda:
                     esquema['description'] = arg.ayuda
                 props[arg.nombre] = esquema

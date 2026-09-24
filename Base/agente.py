@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""
+agente.py — traduce una orden en lenguaje natural a comandos del enjambre,
+con un modelo local (Qwen vía Ollama).
+
+El modelo PROPONE, no manda
+--------------------------------------------------------------------------
+proponer() devuelve comandos ya armados y validados, pero no envía nada: la
+Base los muestra y espera BASE.AI_OK. Un modelo de 1.7B se equivoca una de
+cada cinco o seis órdenes (banco del 2026-09-23), y varios de esos errores son
+comandos VÁLIDOS que hacen otra cosa — un 'deténganse' que salía como WAIT,
+un 've a x,y' que salía como GET_YAW. Ningún validador atrapa eso; solo quien
+lee la propuesta antes de enviarla.
+
+Y el modelo no entra al lazo de control: tarda de 2 a 20 s por respuesta. Elige
+la maniobra (qué formación, a dónde); la navegación sigue siendo del firmware.
+
+Lo que aprendimos del banco y está resuelto acá
+--------------------------------------------------------------------------
+- Con las 36 herramientas acierta 6/12; con las 9 del enjambre, 10/12. La
+  latencia casi no cambia (Ollama reusa el prefijo ya procesado): lo que se
+  pierde es PRECISIÓN. Por eso HERRAMIENTAS es un subconjunto. Con eso y lo de
+  abajo, 15/15 en Base/herramientas/banco_agente.py — correrlo antes y después
+  de tocar una descripción del esquema o el prompt.
+- A veces escribe la llamada como JSON en el texto en lugar de en tool_calls.
+  _llamadas_en_texto() las recupera.
+- Inventa argumentos opcionales ('congreguen alrededor del 2' salía con
+  espaciado_mm=100: robots casi tocándose). Un opcional numérico que no figura
+  en la frase se descarta, y el comando usa el valor por defecto de la Base o
+  del firmware.
+- El estado (poses) va en el mensaje del usuario, no en el del sistema: el
+  prefijo sistema+herramientas queda idéntico entre llamadas y Ollama no lo
+  vuelve a procesar.
+
+Uso suelto (sin Base, para probar):
+    python Base/agente.py "formen una línea con el 1 de líder"
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any
+
+import comandos_schema as cs
+
+OLLAMA_URL = 'http://127.0.0.1:11434'
+MODELO = 'qwen3:1.7b'
+TIMEOUT_S = 120            # la primera llamada carga el modelo en la GPU
+
+# Subconjunto del esquema que ve el modelo. BASE.CONGREGATION y BASE.FORMATION
+# en lugar de sus pares del firmware: esos piden índice de seguidor, que el
+# modelo no puede saber, y con ellos a la vista los elegía y armaba mal.
+HERRAMIENTAS = ('BASE.FORMATION', 'BASE.CONGREGATION', 'BASE.STATUS',
+                'DISPERSE', 'GT', 'MEET', 'ABORT_NAV', 'RANDOMW',
+                'SEARCH_OBJECT')
+
+# Argumentos que el modelo no debe tocar aunque existan en la firma: los
+# llenaba con valores inventados y el defecto del firmware es el correcto.
+OCULTOS = {'GT': {'segmento_mm'}, 'RANDOMW': {'segmento_mm'}}
+
+# Argumentos que fija el agente y el modelo no ve. MEET es una maniobra de
+# grupo, y con 'destino' a la vista el modelo corría los argumentos un lugar:
+# 'júntense en 1000, 800' salía como destino=1000, x=800, sin y.
+FIJOS = {'MEET': {'destino': 'BROADCAST'}}
+
+# Coordenadas que se comparan contra la arena del escenario.
+_COORDS = {'GT', 'MEET'}
+
+
+def _sistema(ids: list[str]) -> str:
+    return (f"Controlas un enjambre de robots AttaBot con ids {', '.join(ids)}. "
+            "Las coordenadas son en mm. Responde SIEMPRE llamando una "
+            "herramienta. Si la orden es para todos los robots usa destino "
+            "'BROADCAST'. No inventes argumentos opcionales: inclúyelos solo "
+            "si la orden da el valor. Juntarse en un PUNTO (x, y) es meet; "
+            "reunirse alrededor de un ROBOT líder es congregación.")
+
+
+def _nombre(clave: str) -> str:
+    return clave.replace('.', '_').lower()
+
+
+_POR_NOMBRE = {_nombre(k): k for k in HERRAMIENTAS}
+
+
+def herramientas_ollama() -> list[dict[str, Any]]:
+    """tool_schemas() del subconjunto, en el formato de Ollama (OpenAI)."""
+    salida = []
+    for t in cs.tool_schemas():
+        clave = _POR_NOMBRE.get(t['name'])
+        if clave is None:
+            continue
+        params = json.loads(json.dumps(t['input_schema']))
+        for oculto in (*OCULTOS.get(clave, ()), *FIJOS.get(clave, {})):
+            params['properties'].pop(oculto, None)
+            if oculto in params['required']:
+                params['required'].remove(oculto)
+        salida.append({'type': 'function',
+                       'function': {'name': t['name'],
+                                    'description': t['description'],
+                                    'parameters': params}})
+    return salida
+
+
+@dataclass
+class Propuesta:
+    comandos: list[tuple[str, str]] = field(default_factory=list)  # (destino, instrucción)
+    avisos: list[str] = field(default_factory=list)
+    texto: str = ''            # lo que dijo el modelo si no llamó herramientas
+    segundos: float = 0.0
+
+
+def _llamadas_en_texto(contenido: str) -> list[dict[str, Any]]:
+    """Recupera una llamada que el modelo escribió como JSON en el texto."""
+    m = re.search(r'\{.*\}', contenido or '', re.S)
+    if not m:
+        return []
+    try:
+        j = json.loads(m.group(0))
+    except ValueError:
+        return []
+    if isinstance(j, dict) and j.get('name') in _POR_NOMBRE:
+        return [{'function': {'name': j['name'],
+                              'arguments': j.get('arguments') or {}}}]
+    return []
+
+
+def _numeros(frase: str) -> set[float]:
+    return {float(n) for n in re.findall(r'-?\d+(?:[.,]\d+)?',
+                                         frase.replace(',', ' '))}
+
+
+def _armar(llamada: dict[str, Any], frase: str, ids: list[str],
+           arena: tuple[float, float] | None,
+           avisos: list[str]) -> tuple[str, str] | None:
+    """Una tool_call del modelo → (destino, instrucción) validada, o None."""
+    f = llamada['function']
+    clave = _POR_NOMBRE.get(f['name'])
+    if clave is None:
+        avisos.append(f"el modelo pidió '{f['name']}', que no está entre sus herramientas")
+        return None
+    args = f.get('arguments') or {}
+    if isinstance(args, str):                       # algunos modelos la mandan serializada
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = {}
+    cmd = cs.SCHEMA[clave]
+    args.update(FIJOS.get(clave, {}))
+
+    # Opcionales numéricos inventados: si el número no está en la frase, fuera.
+    dichos = _numeros(frase)
+    for arg in cmd.args:
+        if arg.requerido or arg.nombre not in args or arg.tipo not in ('int', 'float'):
+            continue
+        if arg.nombre in OCULTOS.get(clave, ()):
+            args.pop(arg.nombre)
+            continue
+        try:
+            if float(args[arg.nombre]) not in dichos:
+                avisos.append(f"descarto {arg.nombre}={args[arg.nombre]}: "
+                              "no lo dijiste, va el valor por defecto")
+                args.pop(arg.nombre)
+        except (TypeError, ValueError):
+            args.pop(arg.nombre)
+
+    if cmd.destino == 'robot':
+        destino = str(args.get('destino', '')).strip()
+        if destino.upper() in ('BROADCAST', 'TODOS', 'ALL'):
+            args['destino'] = 'BROADCAST'
+        elif destino not in ids:
+            avisos.append(f"destino '{destino}' no es un robot conectado "
+                          f"({', '.join(ids)})")
+            return None
+
+    if 'liderID' in args and str(args['liderID']) not in ids:
+        avisos.append(f"líder '{args['liderID']}' no es un robot conectado "
+                      f"({', '.join(ids)})")
+        return None
+
+    if clave in _COORDS and arena:
+        try:
+            x, y = float(args['x']), float(args['y'])
+        except (KeyError, TypeError, ValueError):
+            avisos.append(f'{clave} sin coordenadas x, y válidas')
+            return None
+        if not (0 <= x <= arena[0] and 0 <= y <= arena[1]):
+            avisos.append(f'({x:.0f}, {y:.0f}) queda fuera de la arena '
+                          f'({arena[0]:.0f}x{arena[1]:.0f}mm)')
+            return None
+
+    try:
+        texto = cs.formatear(clave, args)
+    except KeyError as e:
+        avisos.append(f'{clave}: {e.args[0]}')
+        return None
+    ok, error = cs.validar(texto)
+    if not ok:
+        avisos.append(error)
+        return None
+    destino, instruccion = texto.split('.', 1)
+    return destino, instruccion
+
+
+def _post(url: str, ruta: str, cuerpo: dict[str, Any]) -> dict[str, Any]:
+    req = urllib.request.Request(f'{url}{ruta}', json.dumps(cuerpo).encode(),
+                                 {'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        raise ConnectionError(f'Ollama respondió {e.code}: {e.read().decode()[:200]}') from e
+    except (urllib.error.URLError, TimeoutError) as e:
+        raise ConnectionError(
+            f'Ollama no responde en {url} ({e}). Levantalo con:\n'
+            '  OLLAMA_MODELS=/var/lib/ollama ollama serve') from e
+
+
+def _crudo_qwen(url: str, cuerpo: dict[str, Any]) -> str:
+    """El mismo pedido por /api/generate en crudo, con el template de Qwen.
+
+    Devuelve el texto tal cual lo escribió el modelo, <tool_call> incluido.
+    """
+    herramientas = '\n'.join(json.dumps(t, ensure_ascii=False) for t in cuerpo['tools'])
+    sistema, usuario = (m['content'] for m in cuerpo['messages'])
+    prompt = ('<|im_start|>system\n' + sistema + '\n\n# Tools\n\nYou may call one '
+              'or more functions to assist with the user query.\n\nYou are provided '
+              'with function signatures within <tools></tools> XML tags:\n<tools>\n'
+              + herramientas + '\n</tools>\n\nFor each function call, return a json '
+              'object with function name and arguments within <tool_call></tool_call> '
+              'XML tags:\n<tool_call>\n{"name": <function-name>, "arguments": '
+              '<args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\n'
+              + usuario + '<|im_end|>\n<|im_start|>assistant\n')
+    if cuerpo.get('think') is False:
+        prompt += '<think>\n\n</think>\n\n'
+    r = _post(url, '/api/generate', {'model': cuerpo['model'], 'raw': True,
+                                     'stream': False, 'prompt': prompt,
+                                     'options': cuerpo['options']})
+    return r.get('response', '')
+
+
+def proponer(frase: str, ids: list[str],
+             poses: dict[str, tuple[float, float, float] | None] | None = None,
+             arena: tuple[float, float] | None = None,
+             modelo: str = MODELO, url: str = OLLAMA_URL) -> Propuesta:
+    """Frase → comandos propuestos. No envía nada.
+
+    `poses` es {id: (x, y, ángulo)} o None si el robot no se ve; va en el
+    mensaje del usuario para que el modelo pueda resolver 'el más cercano' o
+    'al centro'. `arena` es (ancho, alto) en mm para rechazar destinos fuera.
+    Lanza ConnectionError si Ollama no responde.
+    """
+    import time
+
+    estado = []
+    if arena:
+        estado.append(f'Arena: {arena[0]:.0f} x {arena[1]:.0f} mm.')
+    for rid in ids:
+        p = (poses or {}).get(rid)
+        estado.append(f'Robot {rid}: ' + (f'x={p[0]:.0f} y={p[1]:.0f} ángulo={p[2]:.0f}°'
+                                          if p else 'no visible'))
+    usuario = frase if not estado else f"{frase}\n\n[estado]\n" + '\n'.join(estado)
+
+    cuerpo = {'model': modelo, 'stream': False, 'tools': herramientas_ollama(),
+              'options': {'temperature': 0, 'num_ctx': 4096},
+              'messages': [{'role': 'system', 'content': _sistema(ids)},
+                           {'role': 'user', 'content': usuario}]}
+    # Sin pensar: con thinking genera cientos de tokens (~15 s) antes de una
+    # llamada que ocupa 30. Solo los modelos que lo soportan aceptan la clave.
+    if modelo.startswith('qwen3'):
+        cuerpo['think'] = False
+
+    t0 = time.time()
+    respuesta = _post(url, '/api/chat', cuerpo)
+    mensaje = respuesta.get('message', {})
+    llamadas = mensaje.get('tool_calls') or _llamadas_en_texto(mensaje.get('content', ''))
+    # Ollama 0.34.3 a veces descarta una llamada que el modelo SÍ escribió:
+    # devuelve content y tool_calls vacíos con tokens generados. Visto con
+    # '¿dónde están los robots?' y un robot 'no visible' en el estado; en crudo
+    # el modelo había escrito <tool_call>{"name": "base_status", ...}. Se repite
+    # con el template armado acá y se lee la llamada sin el parser de Ollama.
+    if (not llamadas and not (mensaje.get('content') or '').strip()
+            and respuesta.get('eval_count') and modelo.startswith('qwen')):
+        llamadas = _llamadas_en_texto(_crudo_qwen(url, cuerpo))
+    propuesta = Propuesta(segundos=time.time() - t0)
+    if not llamadas:
+        propuesta.texto = (mensaje.get('content') or '').strip()
+        return propuesta
+    for llamada in llamadas:
+        armado = _armar(llamada, frase, ids, arena, propuesta.avisos)
+        if armado:
+            propuesta.comandos.append(armado)
+    return propuesta
+
+
+if __name__ == '__main__':
+    import sys
+    frase = ' '.join(sys.argv[1:]) or 'formen una línea con el robot 1 de líder'
+    p = proponer(frase, ['1', '2', '3', '4'], arena=(2400, 1750))
+    for d, i in p.comandos:
+        print(f'{d}.{i}')
+    for a in p.avisos:
+        print(f'⚠ {a}')
+    if p.texto:
+        print(f'(sin comando) {p.texto}')
+    print(f'[{p.segundos:.1f}s]')

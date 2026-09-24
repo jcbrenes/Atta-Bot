@@ -137,6 +137,12 @@ _BASE_CMDS = {
     # '1.GT|1200|850' más un print, y con el campo de comandos aceptando destino
     # explícito ya no aportaba nada.
     'OCCLUDE':      'segundos   (solo --sim)',
+    # Orden en lenguaje natural → comando propuesto por el modelo local
+    # (Base/agente.py). No se envía hasta BASE.AI_OK: el modelo acierta mucho
+    # pero no siempre, y sus errores suelen ser comandos válidos que hacen otra
+    # cosa.
+    'AI':           'frase en lenguaje natural',
+    'AI_OK':        '',
     'HELP':         '[verbo]',
 }
 
@@ -539,6 +545,8 @@ class Base(object):
         # Verbos de la gramática vieja ya avisados: el recordatorio sale una vez
         # por verbo y no en cada comando, que sería ruido en medio de una corrida.
         self._legacyWarned = set()
+        # Comandos que propuso el agente y esperan BASE.AI_OK: [(destino, instr)].
+        self._aiPendiente = []
         self.broadcastIP = ''
         self.port = int
         self.threadInputAlive = True
@@ -3165,6 +3173,19 @@ class Base(object):
                 return formato()
             self.startFormation(' '.join(args))
 
+        elif verbo == 'AI':
+            if not args:
+                return formato()
+            # La frase puede traer comas o puntos; solo '|' la habría cortado.
+            self._proponerAI(' '.join(args), log)
+
+        elif verbo == 'AI_OK':
+            if not self._aiPendiente:
+                return log('No hay propuesta del agente pendiente. BASE.AI|<frase>')
+            pendiente, self._aiPendiente = self._aiPendiente, []
+            for destino, instruccion in pendiente:
+                self.dispatch(destino, instruccion, log)
+
         elif verbo == 'OCCLUDE':
             if not self.simMode:
                 return log('OCCLUDE solo existe en modo --sim')
@@ -3175,6 +3196,44 @@ class Base(object):
 
         else:
             log(f"BASE no conoce '{verbo}'. Probá BASE.HELP")
+
+
+    @runOnThread
+    def _proponerAI(self, frase, log):
+        """Pide al modelo local el comando para 'frase' y lo deja pendiente.
+
+        En un hilo porque la primera llamada tarda hasta 20 s (carga el modelo
+        en la GPU): desde la GUI eso congelaba la ventana. BASE.STATUS se
+        ejecuta directo porque solo lee; todo lo que mueve robots espera
+        BASE.AI_OK.
+        """
+        import agente                    # diferido: la Base anda sin Ollama
+        ids = sorted(self.robots, key=lambda r: int(r) if r.isdigit() else r)
+        poses = {}
+        for rid in ids:
+            x, y, ang = self.robots[rid].getPose()
+            poses[rid] = None if x == -1 else (x, y, ang)
+        log(f'🤖 pensando: "{frase}"…')
+        try:
+            p = agente.proponer(frase, ids, poses, self.arenaMm())
+        except ConnectionError as e:
+            return log(f'🤖 {e}')
+
+        for aviso in p.avisos:
+            log(f'🤖 ⚠ {aviso}')
+        if p.texto and not p.comandos:
+            log(f'🤖 (no propuso comando) {p.texto[:200]}')
+        if not p.comandos:
+            self._aiPendiente = []
+            return log(f'🤖 sin comando que enviar [{p.segundos:.1f}s]')
+
+        if p.comandos == [('BASE', 'STATUS')]:
+            return self._dispatchBase('STATUS', log)
+        self._aiPendiente = p.comandos
+        for destino, instruccion in p.comandos:
+            log(f'🤖 propuesta: {destino}.{instruccion}')
+        log(f'🤖 [{p.segundos:.1f}s] BASE.AI_OK para enviarla, o una nueva '
+            f'BASE.AI|... para descartarla')
 
 
     def _printHelp(self, verbo, log):
