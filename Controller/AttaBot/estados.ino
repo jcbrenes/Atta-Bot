@@ -727,11 +727,16 @@ void StateSearchApproach() {
 void loop() {
   ledCtrl.update();
   WiFiStatus();
+  // El sensor de color y la consola serie van antes del corte por WiFi: asi
+  // se puede calibrar el color por USB con el robot fuera de la red.
+  SetupFrontSensor();
+#ifdef DebugSerial
+  ReadSerialCommands();
+#endif
   if (WiFi.status() != WL_CONNECTED)
     return;
   ReadUdpPackets();
   ReadSensors();
-  SetupFrontSensor();
 
   // Lectura IMU no bloqueante — se ejecuta solo si la IMU está disponible
   // y han pasado al menos imuReadInterval ms desde la última lectura.
@@ -759,10 +764,6 @@ void loop() {
              ekf.x, ekf.y, ekf.AngleDeg(), ekf.PosSigma(), ekf.accDist);
     SendMessage(robots["Base"], ekfBuf);
   }
-
-#ifdef DebugSerial
-  ReadSerialCommands();
-#endif
 
   switch (state) {
   case WAIT:
@@ -866,7 +867,7 @@ void SelectMovementRW() {
 // Consola serie de diagnostico, solo con DebugSerial activo.
 void ReadSerialCommands() {
   if (Serial.available()) {
-    String command = Serial.readString();
+    String command = Serial.readStringUntil('\n');
     command.trim();
 
     int separatorIndex = command.indexOf('|');
@@ -894,7 +895,11 @@ void ReadSerialCommands() {
       Serial.println("Robot detenido");
 
     } else {
-      Serial.println("Comandos: MOVE|valor, TURN|valor, STOP");
+      // Cualquier otro comando va al mismo despachador que el UDP, con la
+      // respuesta repetida por serie (COLOR_READ, COLOR_WB, GET_STATUS...).
+      serialReply = true;
+      DispatchCommand(command);
+      serialReply = false;
     }
   }
 }

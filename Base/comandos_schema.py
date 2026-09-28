@@ -137,6 +137,12 @@ SCHEMA: dict[str, Cmd] = {
                     'Balance de blancos del sensor de color, propio de cada robot: '
                     'guarda en NVS lo que ESE sensor lee sobre el patrón neutro.'),
 
+    'COLOR_K': Cmd('robot', (_f('k', req=False, ayuda='sin argumentos reporta el '
+                                'vigente', rango=(1.0, 5.0)),
+                             _e('persistencia', ('SAVE',), req=False)),
+                   'Cuánto tiene que destacar un canal normalizado sobre los otros '
+                   'dos para dar el color por bueno. SAVE lo guarda en NVS.'),
+
     # --- calibración y ajustes ----------------------------------------------
     'GETPPR': Cmd('robot', (), 'Reporta los pulsos por revolución vigentes.'),
     'SETPPR': Cmd('robot', (_f('valor'), _e('persistencia', ('TEMP', 'SAVE'),

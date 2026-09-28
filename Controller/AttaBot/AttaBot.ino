@@ -26,6 +26,9 @@
 #define DebugSerialPrint(x) Serial.print(x)
 #define DebugSerialPrintln(x) Serial.println(x)
 #define DebugSerialPrintf(x, ...) Serial.printf(x, ##__VA_ARGS__)
+// Mientras se atiende un comando llegado por la consola serie, SendMessage
+// repite la respuesta por serie ademas de mandarla a la Base.
+bool serialReply = false;
 #else
 #define DebugSerialPrint(x)
 #define DebugSerialPrintln(x)
@@ -298,11 +301,20 @@ uint16_t colorIntegrationMs = COLOR_INTEGRATION_MS_DEFAULT;
 // umbral) de forma repetible, en dos exposiciones y dos posiciones.
 //
 // (0,0,0) = sin calibrar: MatchColor compara los canales crudos, como antes.
+//
+// OJO (2026-09-28): a la distancia de lectura (1-3 cm) el patron NO se repite.
+// Atta_2 en el mismo lugar, girado 90 grados, dio un patron 33% distinto en
+// R/G: lo que llega al sensor ahi es la luz que se cuela entre robot y objeto,
+// y depende de hacia donde mira. Sin una luz propia junto al sensor el balance
+// mete mas error que el sesgo que corrige; por ahora los robots van SIN el.
 uint16_t colorWbR = 0, colorWbG = 0, colorWbB = 0;
 // Cuanto tiene que destacar un canal sobre los otros dos para dar el color por
 // bueno. Con el balance puesto, el neutro queda en 1.0 en los tres canales, asi
-// que este numero pasa a ser margen limpio sobre el fondo.
-const float COLOR_MATCH_K = 1.5f;
+// que este numero pasa a ser margen limpio sobre el fondo. Se ajusta en vivo
+// con COLOR_K (persistido en NVS): el 1.5 original se eligio sin datos, y el
+// 2026-09-28 el azul real de Atta_1 dio B/G 1.43-1.53 a distancia de lectura.
+const float COLOR_MATCH_K_DEFAULT = 1.5f;
+float colorMatchK = COLOR_MATCH_K_DEFAULT;
 
 ObstacleState obstacles;
 MovementMetrics movement;
@@ -438,6 +450,7 @@ void SavePID(float kp, float ki, float kd);
 
 // Comunicación
 void ReadUdpPackets();
+void DispatchCommand(String command);
 void SendMessage(IPAddress host, const char *message);
 void SendPose();
 void MessageDebugf(const char *format, ...);
@@ -607,6 +620,8 @@ void InitializePPR() {
   colorWbR = preferences.getUShort("cwb_r", 0);
   colorWbG = preferences.getUShort("cwb_g", 0);
   colorWbB = preferences.getUShort("cwb_b", 0);
+  colorMatchK = preferences.getFloat("color_k", COLOR_MATCH_K_DEFAULT);
+  DebugSerialPrintf("Umbral de color k: %.2f\n", colorMatchK);
   DebugSerialPrintf("Balance de blancos del color: %u/%u/%u%s\n", colorWbR,
                     colorWbG, colorWbB,
                     (colorWbR && colorWbG && colorWbB) ? "" : " (SIN CALIBRAR)");

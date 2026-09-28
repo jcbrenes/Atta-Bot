@@ -101,7 +101,7 @@ bool MatchColor(const char *target, uint16_t r, uint16_t g, uint16_t b,
     gn /= colorWbG;
     bn /= colorWbB;
   }
-  const float k = COLOR_MATCH_K;
+  const float k = colorMatchK;
   if (strcmp(target, "rojo") == 0)  return rn > gn * k && rn > bn * k;
   if (strcmp(target, "verde") == 0) return gn > rn * k && gn > bn * k;
   if (strcmp(target, "azul") == 0)  return bn > rn * k && bn > gn * k;

@@ -15,6 +15,9 @@
 
 // Manda un datagrama UDP al host indicado, en el puerto del protocolo.
 void SendMessage(IPAddress host, const char *message) {
+#ifdef DebugSerial
+  if (serialReply) Serial.println(message);
+#endif
   udp.beginPacket(host, localPort);
   udp.write(reinterpret_cast<const uint8_t *>(message), strlen(message));
   udp.endPacket();
@@ -993,7 +996,13 @@ void HandleColorRead(const std::array<String, 6> &arguments) {
                                                : colorIntegrationMs);
   }
   uint16_t r, g, b, c;
+  // La proximidad convierte mientras integra el color, asi que sale gratis y
+  // dice a que distancia se midio (sin WiFi GET_STATUS no la actualiza). Despues
+  // se deja el motor como lo espera el ciclo de ReadSensors.
+  frontSensor.enableProximity(true);
   ReadColorRaw(r, g, b, c);
+  uint8_t prox = frontSensor.readProximity();
+  frontSensor.enableProximity(isCentralCycleActive);
   // Se informan tambien los canales NORMALIZADOS, que son los que mira
   // MatchColor: sobre el patron con el que se calibro tienen que dar 1.00 en
   // los tres, y eso hace verificable de un vistazo que COLOR_WB quedo bien.
@@ -1002,9 +1011,10 @@ void HandleColorRead(const std::array<String, 6> &arguments) {
     snprintf(norm, sizeof(norm), " norm=%.2f/%.2f/%.2f", (float)r / colorWbR,
              (float)g / colorWbG, (float)b / colorWbB);
   }
-  char buf[140];
-  snprintf(buf, sizeof(buf), "COLOR: R=%u G=%u B=%u C=%u gain=%ux t=%ums%s", r,
-           g, b, c, colorGain, colorIntegrationMs, norm);
+  char buf[150];
+  snprintf(buf, sizeof(buf),
+           "COLOR: R=%u G=%u B=%u C=%u gain=%ux t=%ums prox=%u%s", r, g, b, c,
+           colorGain, colorIntegrationMs, prox, norm);
   SendMessage(robots["Base"], buf);
 }
 
@@ -1073,6 +1083,33 @@ void HandleColorWhiteBalance(const std::array<String, 6> &arguments) {
   SendMessage(robots["Base"], buf);
 }
 
+  // COLOR_K — cuanto tiene que destacar un canal (normalizado) sobre los otros
+  // dos para que MatchColor de el color por bueno.
+  // Uso: COLOR_K              reporta el vigente
+  //      COLOR_K|1.3          lo fija hasta reiniciar
+  //      COLOR_K|1.3|SAVE     y lo guarda en NVS
+  // Debajo de 1 un canal "gana" sin destacar y dos colores matchean a la vez.
+void HandleColorK(const std::array<String, 6> &arguments) {
+  char buf[80];
+  if (arguments[1] != "") {
+    float k = arguments[1].toFloat();
+    if (k < 1.0f || k > 5.0f) {
+      snprintf(buf, sizeof(buf), "COLOR_K: RECHAZADO %.2f (rango 1.0-5.0)", k);
+      SendMessage(robots["Base"], buf);
+      return;
+    }
+    colorMatchK = k;
+    if (arguments[2] == "SAVE") {
+      preferences.begin("attabot-config", false);
+      preferences.putFloat("color_k", colorMatchK);
+      preferences.end();
+    }
+  }
+  snprintf(buf, sizeof(buf), "COLOR_K: %.2f%s", colorMatchK,
+           arguments[2] == "SAVE" ? " (guardado)" : "");
+  SendMessage(robots["Base"], buf);
+}
+
 // ABORT_NAV — corta cualquier navegacion o busqueda en curso y deja el robot
 // quieto.
 void HandleAbortNav(const std::array<String, 6> &arguments) {
@@ -1101,8 +1138,7 @@ void HandleGetYaw(const std::array<String, 6> &arguments) {
   SendMessage(robots["Base"], buffer);
 }
 
-// Punto de entrada del protocolo: lee un datagrama, lo parte en comando y
-// argumentos, y despacha al handler que corresponda.
+// Punto de entrada del protocolo: lee un datagrama y lo despacha.
 void ReadUdpPackets() {
   int packetBytes = udp.parsePacket();
   if (!packetBytes) {
@@ -1116,7 +1152,12 @@ void ReadUdpPackets() {
   DebugSerialPrintf("Recibidos %d bytes de %s: %s\n", packetBytes,
                     udp.remoteIP().toString().c_str(), receivedPacket);
 
-  String command(receivedPacket);
+  DispatchCommand(String(receivedPacket));
+}
+
+// Parte un comando en nombre y argumentos y lo despacha al handler que
+// corresponda. Lo usan el UDP y la consola serie.
+void DispatchCommand(String command) {
   std::array<String, 6> arguments = SeparateCommand(command, '|');
   command = arguments[0];
 
@@ -1154,6 +1195,7 @@ void ReadUdpPackets() {
   else if (command == "SEARCH_OBJECT") HandleSearchObject(arguments);
   else if (command == "COLOR_READ") HandleColorRead(arguments);
   else if (command == "COLOR_WB") HandleColorWhiteBalance(arguments);
+  else if (command == "COLOR_K") HandleColorK(arguments);
   else if (command == "ABORT_NAV") HandleAbortNav(arguments);
   else if (command == "GET_YAW") HandleGetYaw(arguments);
 }
