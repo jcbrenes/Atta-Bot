@@ -35,6 +35,8 @@ Uso:
   python3 Base/ir_check.py --ip 192.168.1.101 --thr 25 --save  # fijar umbral a mano
   python3 Base/ir_check.py --ip 192.168.1.101 --color   # calibrar COLOR (rojo vs azul)
   python3 Base/ir_check.py --ip 192.168.1.101 --color rojo,verde,azul --samples 50
+  python3 Base/ir_check.py --serial /dev/ttyUSB0 --wb  # balance de blancos por USB
+  python3 Base/ir_check.py --serial /dev/ttyUSB0 --color rojo,verde,azul  # color sin red
   python3 Base/ir_check.py                              # descubre por broadcast y usa el 1º
   python3 Base/ir_check.py --monitor --all             # monitor de todos los que respondan
 """
@@ -65,13 +67,18 @@ COLOR_RE = re.compile(r'COLOR: R=(\d+) G=(\d+) B=(\d+) C=(\d+)')
 # Si el robot tiene balance de blancos (COLOR_WB), la respuesta agrega los
 # canales ya divididos por lo que ese sensor lee sobre el patrón neutro.
 NORM_RE = re.compile(r'norm=([\d.]+)/([\d.]+)/([\d.]+)')
+# COLOR_READ también dice a qué proximidad se midió (firmware ≥ 2026-09-28).
+# Por serie es la única fuente: sin WiFi el robot no refresca el Prox de GET_STATUS.
+COLOR_PROX_RE = re.compile(r'prox=(\d+)')
 
 # Proximidad a la que el firmware se detiene a leer color (SEARCH_PROX_NEAR en
 # AttaBot.ino). Calibrar a otra distancia mide una lectura que el robot nunca va
 # a tomar, así que el modo --color guía hasta este valor antes de muestrear.
 SEARCH_PROX_NEAR = 180
-# COLOR_MATCH_K de MatchColor() (motores.ino): `rn > gn * k && rn > bn * k`.
+# k de MatchColor() (motores.ino): `rn > gn * k && rn > bn * k`. Es el default
+# del firmware; --color lo reemplaza por el que el robot reporta con COLOR_K.
 FW_COLOR_K = 1.5
+COLOR_K_RE = re.compile(r'COLOR_K: ([\d.]+)')
 # Guard de MatchColor(): con el canal claro por debajo de esto la proporción
 # entre canales no significa nada y la lectura se descarta.
 FW_CLEAR_MIN = 10
@@ -110,6 +117,43 @@ def make_socket(port, interface):
                  f'  ¿La base sigue corriendo? Cerrala (escribí BREAK) y reintentá.')
     s.settimeout(0.25)
     return s
+
+
+class SerialLink:
+    """El robot por USB con la interfaz del socket UDP (sendto/recvfrom).
+
+    Para calibrar con el robot fuera de la red: el firmware manda a su
+    despachador lo que llega por la consola serie y repite la respuesta ahí.
+    Cada línea que imprime el robot es un "datagrama"; las trazas de debug que
+    no matchean ninguna regex se ignoran solas."""
+
+    def __init__(self, port):
+        import serial  # pyserial: solo hace falta en este modo
+        self.ser = serial.Serial()
+        self.ser.port, self.ser.baudrate = port, 115200
+        # Sin tocar DTR/RTS: con ellos el auto-reset del ESP32 reinicia el robot.
+        self.ser.dtr = self.ser.rts = False
+        try:
+            self.ser.open()
+        except serial.SerialException as e:
+            sys.exit(f'✗ No pude abrir {port} ({e}).')
+        self.timeout = 0.25
+
+    def settimeout(self, t):
+        self.timeout = t
+
+    def sendto(self, data, _addr):
+        self.ser.write(data.rstrip(b'\n') + b'\n')
+
+    def recvfrom(self, _n):
+        self.ser.timeout = self.timeout
+        line = self.ser.readline()
+        if not line:
+            raise socket.timeout()
+        return line.strip(), ('serie', 0)
+
+    def recv(self, n):
+        return self.recvfrom(n)[0]
 
 
 def parse_status(msg):
@@ -526,7 +570,7 @@ def pot_calibrate(sock, target, port, channel):
 
 
 # ── Modo calibración de COLOR (APDS9960 → SEARCH_OBJECT / percepción colectiva) ─
-def _match_color(target, r, g, b, c, k=FW_COLOR_K):
+def _match_color(target, r, g, b, c, k=None):
     """Réplica de MatchColor() (motores.ino) para correr las lecturas medidas
     contra la regla REAL del firmware sin tener que flashear ni adivinar.
 
@@ -534,6 +578,8 @@ def _match_color(target, r, g, b, c, k=FW_COLOR_K):
     lo tiene (ver _normalizar): el firmware compara los canales normalizados, y
     comparar los crudos daba otra matriz de confusión que la del robot. Compara
     en float, como el firmware desde que existe COLOR_WB."""
+    if k is None:
+        k = FW_COLOR_K
     if c < FW_CLEAR_MIN:
         return False
     own, others = _channels(target, r, g, b)
@@ -592,15 +638,20 @@ def _position_with_prox(sock, target, port, prompt, secs):
     while time.time() - t0 < secs:
         now = time.time()
         if now - last_poll >= 0.1:
-            send(sock, target, port, 'GET_STATUS')
+            send(sock, target, port,
+                 'COLOR_READ' if isinstance(sock, SerialLink) else 'GET_STATUS')
             last_poll = now
         try:
             data, _ = sock.recvfrom(2048)
         except socket.timeout:
             continue
-        st = parse_status(data.decode(errors='replace'))
+        msg = data.decode(errors='replace')
+        st = parse_status(msg)
+        cp = COLOR_PROX_RE.search(msg) if COLOR_RE.search(msg) else None
         if st and st['prox'] is not None:
             prox = st['prox']
+        elif cp:
+            prox = int(cp.group(1))
         ptxt = str(prox) if prox is not None else '?'
         marca = '✓ en rango' if (prox or 0) >= SEARCH_PROX_NEAR else '… acercá  '
         left = secs - (time.time() - t0)
@@ -649,7 +700,24 @@ def _sample_color(sock, target, port, n, label, wb_obs=None):
     return vals
 
 
-def color_calibrate(sock, target, port, classes, samples, countdown):
+def _leer_k_del_robot(sock, target, port):
+    """El informe tiene que juzgar con el k que el robot usa DE VERDAD."""
+    global FW_COLOR_K
+    send(sock, target, port, 'COLOR_K')
+    t0 = time.time()
+    while time.time() - t0 < 1.5:
+        try:
+            m = COLOR_K_RE.search(sock.recvfrom(2048)[0].decode(errors='replace'))
+        except socket.timeout:
+            continue
+        if m:
+            FW_COLOR_K = float(m.group(1))
+            print(f'k del robot: {FW_COLOR_K:.2f}')
+            return
+    print(f'⚠ El robot no contestó COLOR_K (¿firmware viejo?): uso k={FW_COLOR_K}.')
+
+
+def color_calibrate(sock, target, port, classes, samples, countdown, robot=None):
     """Mide RGBC por clase de objeto y evalúa si MatchColor() los separa.
 
     El objetivo NO es solo ver números: es correr las lecturas reales contra la
@@ -663,14 +731,24 @@ def color_calibrate(sock, target, port, classes, samples, countdown):
     print(f'Clases: {", ".join(classes)} + FONDO (lo que ve sin objeto).\n')
     set_masks(sock, target, port, {'C': 0})
     drain(sock)
+    _leer_k_del_robot(sock, target, port)
 
     data = {}
+    proxs = {}
     wb_obs = []
     for name in classes:
-        _position_with_prox(
+        # A otra distancia cambia el TONO, no solo el brillo (la hoja blanca
+        # daba 16% más azul a prox 95 que pegada): no se muestrea hasta que
+        # el objeto esté donde el robot lee de verdad.
+        prox = _position_with_prox(
             sock, target, port,
-            f'\nPASO · {name.upper()} — poné el objeto {name} frente al sensor.',
+            f'\nPASO · {name.upper()} — poné el objeto {name} PEGADO al sensor (~1 cm).',
             countdown)
+        while (prox or 0) < SEARCH_PROX_NEAR:
+            prox = _position_with_prox(
+                sock, target, port,
+                f'  ⚠ prox={prox}: más cerca, hasta «✓ en rango».', countdown)
+        proxs[name] = prox
         drain(sock)
         vals = _sample_color(sock, target, port, samples, f'{name.upper():6s}',
                              wb_obs)
@@ -692,7 +770,67 @@ def color_calibrate(sock, target, port, classes, samples, countdown):
         countdown)
     drain(sock)
     fondo = _sample_color(sock, target, port, samples, 'FONDO ', wb_obs)
-    _color_report(data, fondo or [], classes, _balance_blancos(wb_obs))
+    wb = _balance_blancos(wb_obs)
+    _guardar_color(robot or target, data, fondo or [], wb, proxs)
+    _color_report(data, fondo or [], classes, wb)
+
+
+def _guardar_color(robot, data, fondo, wb, proxs):
+    """Las lecturas crudas a ConsoleLogs/, para comparar robots y elegir k
+    con todos juntos: la pantalla se pierde y el informe no alcanza."""
+    carpeta = os.path.join(os.path.dirname(HERE), 'ConsoleLogs')
+    os.makedirs(carpeta, exist_ok=True)
+    nombre = re.sub(r'[^\w.-]', '_', str(robot))
+    ruta = os.path.join(carpeta,
+                        f'Color_{nombre}_{time.strftime("%Y%m%d_%H%M%S")}.json')
+    with open(ruta, 'w') as f:
+        json.dump({'robot': robot, 'fecha': time.strftime('%Y-%m-%d %H:%M:%S'),
+                   'wb': wb, 'k_firmware': FW_COLOR_K, 'prox': proxs,
+                   'rgbc': {**data, 'fondo': fondo}}, f)
+    print(f'\n  Lecturas guardadas en {os.path.relpath(ruta)}')
+
+
+def white_balance(sock, target, port, countdown):
+    """COLOR_WB guiado: patrón neutro a la distancia de lectura, y verificación.
+
+    Lo guardado es sensor + luz: medirlo con la luz de la arena y a
+    prox ≥ SEARCH_PROX_NEAR, que es donde lee SEARCH_APPROACH."""
+    print('\n═══ Balance de blancos (COLOR_WB) ═══')
+    prox = _position_with_prox(
+        sock, target, port,
+        '\nPoné el patrón NEUTRO (hoja blanca doblada) frente al sensor, con la luz de la arena.',
+        countdown)
+    if (prox or 0) < SEARCH_PROX_NEAR:
+        sys.exit(f'✗ prox={prox} < {SEARCH_PROX_NEAR}: el patrón quedaría medido a '
+                 'otra distancia que la de lectura. Acercalo y repetí.')
+    drain(sock)
+    send(sock, target, port, 'COLOR_WB')
+    t0 = time.time()
+    resp = None
+    while resp is None and time.time() - t0 < 3:
+        try:
+            msg = sock.recvfrom(2048)[0].decode(errors='replace')
+        except socket.timeout:
+            continue
+        if 'COLOR_WB:' in msg:
+            resp = msg[msg.index('COLOR_WB:'):]
+    print(f'  {resp or "✗ sin respuesta a COLOR_WB"}')
+    if not resp or 'GUARDADO' not in resp:
+        sys.exit(1)
+    # Verificación: sobre el mismo patrón los normalizados tienen que dar ≈1.
+    wb_obs = []
+    vals = _sample_color(sock, target, port, 5, 'VERIF ', wb_obs)
+    wb = _balance_blancos(wb_obs)
+    if not vals or not wb:
+        sys.exit('✗ COLOR_READ no devolvió norm=: el balance no quedó puesto.')
+    # MatchColor compara razones entre canales: el brillo se cancela y lo que
+    # cuenta es el tono. Se mide cada norm contra el promedio de los tres.
+    norms = [_normalizar(v, wb) for v in vals]
+    tono = max(abs(x / (sum(n) / 3) - 1) for n in norms for x in n)
+    brillo = [sum(n) / 3 for n in norms]
+    print(f'  norm sobre el patrón: desvío de tono {tono:.1%} '
+          f'{"✓" if tono < 0.05 else "⚠ revisá: la luz cambió de color"}'
+          f'  (brillo {min(brillo):.2f}-{max(brillo):.2f}, no afecta)')
 
 
 def _color_report(data, fondo, classes, wb=None):
@@ -791,9 +929,8 @@ def _color_report(data, fondo, classes, wb=None):
                   f'{lado}.\n          k válido en ({cruce:.2f}, {peor:.2f}) → '
                   f'recomendado {rec:.2f}{nota}')
 
-    print('\n  El k vive en MatchColor() (Base→firmware: motores.ino). Hoy es una\n'
-          '  constante de compilación: cambiarlo exige reflashear, no hay comando\n'
-          '  que lo persista como SENSOR_THRESHOLD hace con la proximidad.')
+    print('\n  El k se cambia en vivo con COLOR_K|valor (y |SAVE para guardarlo en\n'
+          '  NVS). Antes de fijarlo, medir los 4 robots: el k es de la flota.')
 
 
 def motors(sock, target, port, pct):
@@ -882,6 +1019,15 @@ def main():
                     help='calibración guiada de COLOR del APDS9960: mide RGBC por '
                          'clase de objeto y evalúa si MatchColor() las separa '
                          "(default 'rojo,azul'; también sirve 'rojo,verde,azul')")
+    ap.add_argument('--wb', action='store_true',
+                    help='balance de blancos guiado: COLOR_WB sobre el beige a '
+                         'distancia de lectura, y verificación norm≈1')
+    ap.add_argument('--serial', metavar='PUERTO',
+                    help='hablar con el robot por USB (p.ej. /dev/ttyUSB0) en vez '
+                         'de UDP: para calibrar color sin estar en la red')
+    ap.add_argument('--robot', metavar='NOMBRE',
+                    help='con --color: nombre para el archivo de lecturas '
+                         '(p.ej. Atta_1; default la IP o el puerto)')
     ap.add_argument('--samples', type=int, default=30, metavar='N',
                     help='con --color: lecturas por clase (default 30)')
     ap.add_argument('--motors', nargs='?', const=40, type=int, metavar='PWM%',
@@ -908,11 +1054,21 @@ def main():
     port = a.port or port_cfg
     target = a.ip or bcast
 
-    sock = make_socket(port, iface)
-    print(f'ir_check — puerto {port}, objetivo {target} '
-          f'({"unicast" if a.ip else "broadcast"}).')
-    found = register(sock, target, port, bcast)
-    if found:
+    if a.serial:
+        if not (a.color is not None or a.wb):
+            sys.exit('--serial solo sirve con --color o --wb (el resto necesita el '
+                     'ciclo de sensores, que sin WiFi no corre).')
+        sock = SerialLink(a.serial)
+        print(f'ir_check — por serie en {a.serial}.')
+        found = {}
+    else:
+        sock = make_socket(port, iface)
+        print(f'ir_check — puerto {port}, objetivo {target} '
+              f'({"unicast" if a.ip else "broadcast"}).')
+        found = register(sock, target, port, bcast)
+    if a.serial:
+        pass  # por serie hay un solo robot y ya está enfocado
+    elif found:
         who = '  '.join(f'{rid}@{ip}' for ip, rid in sorted(found.items()))
         print(f'Robot(s) detectado(s): {who}')
         if not a.ip and len(found) == 1:
@@ -922,13 +1078,16 @@ def main():
         print('⚠ Nadie respondió todavía (seguirá intentando en el sondeo).')
 
     drain(sock)
-    if a.color is not None:
+    if a.wb:
+        white_balance(sock, target, port, a.countdown)
+    elif a.color is not None:
         clases = [c.strip().lower() for c in a.color.split(',') if c.strip()]
         malas = [c for c in clases if c not in ('rojo', 'verde', 'azul')]
         if malas:
             sys.exit(f'Color(es) inválido(s): {", ".join(malas)}. '
                      'MatchColor() solo conoce rojo/verde/azul.')
-        color_calibrate(sock, target, port, clases, a.samples, a.countdown)
+        color_calibrate(sock, target, port, clases, a.samples, a.countdown,
+                        a.robot)
     elif a.motors is not None:
         motors(sock, target, port, a.motors)
     elif a.thr is not None:
