@@ -40,6 +40,7 @@ los escribe.
 | `marker_acrilico.py` | genera los SVG de corte de los markers |
 | `test_network_config.py` | prueba de la configuración de red |
 | `ValidacionRandomWalk.py` | validación del random walk |
+| `mapa_obsidian.py` | mapa navegable del firmware como vault de Obsidian, generado desde el código |
 
 Se corren desde `Base/`, no desde adentro de `herramientas/`, porque la ruta a la
 calibración de la cámara es relativa al directorio de trabajo:
