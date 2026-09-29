@@ -70,6 +70,16 @@ bool serialReply = false;
 // WiFi
 const char *ssid = "Atta-Bot";
 const char *password = "attabot1234";
+// Reconexion: cuanto se espera a que un intento conecte, cuantos intentos
+// fallidos disparan un reinicio completo de la radio, y las pausas que necesita.
+const unsigned long wifiConnectTimeoutMs = 10000;
+const int wifiMaxRetriesBeforeReset = 3;
+const unsigned long wifiRadioOffDelayMs = 500;
+const unsigned long wifiDisconnectDelayMs = 100;
+// WiFi.status() nunca devuelve wifiStatusUnknown; los codigos conocidos van de 0
+// a wifiStatusLastKnown.
+const uint8_t wifiStatusUnknown = 255;
+const uint8_t wifiStatusLastKnown = 6;
 const unsigned int localPort = 6060;
 char receivedPacket[255];
 
@@ -135,6 +145,11 @@ const int lateralCycle = random(numberOfCycles);
 const int centralCycle =
     (lateralCycle + random(1, numberOfCycles)) % numberOfCycles;
 const unsigned minObstacleTime = 1350;
+// El central es graduado y filtra menos: le basta la mitad del tiempo.
+const unsigned minCentralObstacleTime = minObstacleTime / 2;
+// Los sensores se muestrean dentro del periodo de control, dejando este margen
+// antes del proximo paso del PID.
+const unsigned int sensorSamplingMarginMs = 2;
 
 // Detección de robots
 const float robotDistanceMargin = 260;
@@ -237,6 +252,8 @@ bool imuAvailable = false;
 
 // LEDs
 int maxBrightness = 140;
+// La bateria baja se avisa con el LED a pleno, por encima de maxBrightness.
+const uint8_t ledFullBrightness = 255;
 // Periodo de refresco del LED en color fijo.
 const unsigned long ledSolidRefreshMs = 50;
 // Parpadeos que avisan en que paso fallo el arranque de la IMU.
@@ -255,6 +272,9 @@ int countMessages = 0;
 bool frontSensorInitialized = false;
 unsigned long lastFrontSensorAttempt = 0;
 const unsigned long frontSensorRetryInterval = 5000;
+// Parpadeos del LED mientras falla el APDS9960 o se busca la red WiFi.
+const unsigned long ledFrontSensorBlinkMs = 500;
+const unsigned long ledWifiBlinkMs = 250;
 volatile bool lateralSensorsEnabled = false;
 
 // ============================================================================
@@ -308,6 +328,12 @@ const uint16_t COLOR_INTEGRATION_MS_DEFAULT = 100;
 // El tope de integracion no es el del chip (~709ms) sino el que HandleColorRead
 // puede esperar sin dejar de atender la red.
 const uint16_t COLOR_INTEGRATION_MS_MAX = 200;
+const uint16_t colorIntegrationMsMin = 3;
+// ReadColorRaw consulta cada colorReadPollMs y se rinde tras dos integraciones
+// mas un margen.
+const unsigned long colorReadPollMs = 5;
+const unsigned long colorReadTimeoutFactor = 2UL;
+const unsigned long colorReadTimeoutMarginMs = 100UL;
 uint8_t colorGain = COLOR_GAIN_DEFAULT;
 uint16_t colorIntegrationMs = COLOR_INTEGRATION_MS_DEFAULT;
 
