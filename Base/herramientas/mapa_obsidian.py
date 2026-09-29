@@ -18,6 +18,7 @@ Uso:
   python3 Base/herramientas/mapa_obsidian.py --salida ~/otra/carpeta
 """
 import argparse
+import json
 import re
 import shutil
 from collections import defaultdict
@@ -40,8 +41,10 @@ COLORES_GRAFO = {
     'estado': 0xE67E22,
     'comando': 0x27AE60,
     'mensaje': 0xC0392B,
-    'archivo': 0x8E44AD,
 }
+# Las notas de índice (archivos, Índice, Parámetros) sirven para navegar pero en
+# el grafo son centros que no explican nada: se ocultan con este filtro.
+FILTRO_GRAFO = '-tag:#indice'
 
 
 def limpiar_codigo(texto):
@@ -426,6 +429,24 @@ def escribir_vault(salida, funciones, rel, estados, constantes, archivos):
     for comando, handler in rel['comandos'].items():
         comandos_por_handler[handler].add(comando)
     comandos = set(rel['comandos'])
+    handlers = set(rel['comandos'].values())
+    estado_de = {f: e for e, f in rel['ejecuta_estado'].items()}
+
+    def es_despacho(origen, destino):
+        return ((origen == 'DispatchCommand' and destino in handlers)
+                or (origen == 'loop' and destino in estado_de))
+
+    def efectos(funcion):
+        alcanzadas, pendientes = set(), [funcion]
+        while pendientes:
+            actual = pendientes.pop()
+            if actual in alcanzadas or actual in UTILITARIAS:
+                continue
+            alcanzadas.add(actual)
+            pendientes.extend(x for x in rel['llama'][actual] if not es_despacho(actual, x))
+        return set().union(*(rel['pasa_a'][x] | rel['encola'][x] for x in alcanzadas))
+
+    encolables = set().union(*rel['encola'].values())
     emisores = defaultdict(set)
     for funcion, mensajes in rel['emite'].items():
         for mensaje in mensajes:
@@ -440,9 +461,19 @@ def escribir_vault(salida, funciones, rel, estados, constantes, archivos):
             cuerpo += '\n'.join('> ' + l if l else '>' for l in f['doc'].split('\n')) + '\n\n'
         cuerpo += f"**Archivo:** [[{f['archivo']}]] · línea {f['linea']}\n\n"
         cuerpo += f"```cpp\n{f['firma']}\n```\n"
+        if n in handlers:
+            cuerpo += '\nLa despacha `DispatchCommand` al llegar el comando.\n'
+        if n in estado_de:
+            cuerpo += (f'\nLa ejecuta `loop` en cada vuelta mientras el robot esta en '
+                       f'[[Estado {estado_de[n]}]].\n')
         cuerpo += lista('Responde al comando', [f'[[Comando {c}]]' for c in comandos_por_handler[n]])
-        cuerpo += lista('Llama a', [enlace(x) for x in rel['llama'][n]])
-        cuerpo += lista('La llaman', [enlace(x) for x in rel['llamada_por'][n]])
+        cuerpo += lista('Llama a', [enlace(x) for x in rel['llama'][n] if not es_despacho(n, x)])
+        cuerpo += lista('La llaman', [enlace(x) for x in rel['llamada_por'][n] if not es_despacho(x, n)])
+        if n == 'DispatchCommand':
+            cuerpo += lista('Despacha', [f'`{c}` → `{h}`' for c, h in rel['comandos'].items()])
+        if n == 'loop':
+            cuerpo += lista('Ejecuta segun el estado',
+                            [f'`{e}` → `{x}`' for e, x in rel['ejecuta_estado'].items()])
         cuerpo += lista('Pasa al estado', [f'[[Estado {e}]]' for e in rel['pasa_a'][n]])
         cuerpo += lista('Encola', [f'[[Estado {e}]]' for e in rel['encola'][n]])
         cuerpo += lista('Emite', [f'[[Mensaje {m}]]' for m in rel['emite'][n]])
@@ -456,13 +487,23 @@ def escribir_vault(salida, funciones, rel, estados, constantes, archivos):
         ejecutor = rel['ejecuta_estado'].get(e)
         cuerpo = f'# Estado {e}\n\n'
         if ejecutor:
-            cuerpo += f'Lo ejecuta {enlace(ejecutor)} en cada vuelta de [[loop]].\n'
+            cuerpo += f'Lo ejecuta {enlace(ejecutor)} en cada vuelta de `loop`.\n'
+        siguientes = efectos(ejecutor) - {e} if ejecutor else set()
+        if ejecutor == 'StateReadInstruction':
+            siguientes |= encolables
+            cuerpo += ('\nPasa al estado que saca de la cola, que puede ser cualquiera de los '
+                       'que alguien encola.\n')
+        previos = {x for x, f in rel['ejecuta_estado'].items()
+                   if x != e and (e in efectos(f)
+                                  or (f == 'StateReadInstruction' and e in encolables))}
+        cuerpo += lista('Puede seguir con', [f'[[Estado {x}]]' for x in siguientes])
+        cuerpo += lista('Viene de', [f'[[Estado {x}]]' for x in previos])
         cuerpo += lista('Pasan a este estado', [enlace(x) for x, v in rel['pasa_a'].items() if e in v])
         cuerpo += lista('Lo encolan', [enlace(x) for x, v in rel['encola'].items() if e in v])
         escribir(base / 'Estados' / f'Estado {e}.md', 'estado', cuerpo)
 
     for comando, handler in rel['comandos'].items():
-        cuerpo = f'# Comando {comando}\n\nLo atiende {enlace(handler)}, despachado por [[DispatchCommand]].\n'
+        cuerpo = f'# Comando {comando}\n\nLo atiende {enlace(handler)}, despachado por `DispatchCommand`.\n'
         if comando in emisores:
             cuerpo += lista('Lo mandan otros robots desde', [enlace(x) for x in emisores[comando]])
         escribir(base / 'Comandos' / f'Comando {comando}.md', 'comando', cuerpo)
@@ -485,14 +526,14 @@ def escribir_vault(salida, funciones, rel, estados, constantes, archivos):
         cuerpo = f'# {archivo.name}\n\n' + '\n'.join(cabecera).strip() + '\n'
         cuerpo += '\n## Funciones\n' + '\n'.join(
             f"- {enlace(f['nombre'])} (línea {f['linea']})" for f in propias) + '\n'
-        escribir(base / 'Archivos' / f'{archivo.name}.md', 'archivo', cuerpo)
+        escribir(base / 'Archivos' / f'{archivo.name}.md', 'indice', cuerpo)
 
     parametros = '# Parámetros del firmware\n\nConstantes globales de AttaBot.ino, con su valor y su porqué.\n'
     for nombre, c in sorted(constantes.items()):
         parametros += f"\n## `{nombre}` = `{c['valor']}`\n"
         if c['doc']:
             parametros += c['doc'] + '\n'
-    escribir(base / 'Parámetros.md', 'archivo', parametros)
+    escribir(base / 'Parámetros.md', 'indice', parametros)
 
     indice = ('# Mapa del firmware AttaBot\n\n'
               'Generado desde el código por `Base/herramientas/mapa_obsidian.py`. No editar a '
@@ -501,31 +542,42 @@ def escribir_vault(salida, funciones, rel, estados, constantes, archivos):
               'a su handler. Los handlers encolan estados; [[loop]] ejecuta el estado en curso y '
               '[[StateReadInstruction]] saca el siguiente de la cola.\n\n'
               'Colores del grafo: funciones azul, métodos celeste, estados naranja, comandos '
-              'verde, mensajes rojo, archivos violeta. Las funciones utilitarias ('
+              'verde, mensajes rojo. El grafo oculta las notas de índice (esta, los archivos y '
+              'los parámetros), y los estados se enlazan entre sí: siguiendo los naranjas se ve '
+              'la máquina de estados. Tampoco se enlazan DispatchCommand y loop con lo que '
+              'despachan, porque cada comando y cada estado ya se une a su función. Las '
+              'funciones utilitarias ('
               + ', '.join(f'`{u}`' for u in sorted(UTILITARIAS)) +
               ') no se enlazan, porque las llama casi todo.\n\n'
               '## Archivos\n' + '\n'.join(f'- [[{a.name}]]' for a in archivos) + '\n'
               '- [[Parámetros]]\n'
               '\n## Estados\n' + '\n'.join(f'- [[Estado {e}]]' for e in estados) + '\n'
               '\n## Comandos\n' + '\n'.join(f'- [[Comando {c}]]' for c in sorted(comandos)) + '\n')
-    escribir(salida / 'Índice.md', 'archivo', indice)
+    escribir(salida / 'Índice.md', 'indice', indice)
 
 
 def configurar_grafo(salida):
-    """Deja los colores del grafo por tipo de nota, si el vault no tiene los suyos.
+    """Fija los colores del grafo por tipo de nota y el filtro que oculta los
+    índices.
+
+    Conserva el resto de la configuración que el usuario haya cambiado en
+    Obsidian. Si Obsidian está abierto, hay que cerrar y volver a abrir la vista
+    de grafo para que lo tome.
 
     Parámetros:
     - salida (Path): carpeta del vault.
     """
     config = salida / '.obsidian' / 'graph.json'
-    if config.exists():
-        return
     config.parent.mkdir(parents=True, exist_ok=True)
-    grupos = ',\n'.join(
-        f'    {{"query": "tag:#{tag}", "color": {{"a": 1, "rgb": {rgb}}}}}'
-        for tag, rgb in COLORES_GRAFO.items())
-    config.write_text('{\n  "showTags": false,\n  "showOrphans": true,\n'
-                      f'  "colorGroups": [\n{grupos}\n  ]\n}}\n', encoding='utf-8')
+    try:
+        ajustes = json.loads(config.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        ajustes = {}
+    ajustes['colorGroups'] = [{'query': f'tag:#{tag}', 'color': {'a': 1, 'rgb': rgb}}
+                              for tag, rgb in COLORES_GRAFO.items()]
+    ajustes['search'] = FILTRO_GRAFO
+    ajustes.setdefault('showTags', False)
+    config.write_text(json.dumps(ajustes, indent=2) + '\n', encoding='utf-8')
 
 
 def main():
