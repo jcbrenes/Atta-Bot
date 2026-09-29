@@ -81,6 +81,25 @@ FLICKER_REPORT_S = 0.03
 # que se validan los slots.
 FORMATION_DEFAULT_SPACING_MM = 300.0
 SLOT_WALL_MARGIN_MM = 250.0
+# Calibración con la cámara (ver Base.startCalibration): cada cuánto se mira la
+# cámara, ventana quieta de los extremos, pérdida del marcador que aborta,
+# quietud que da por terminada la maniobra, duración mínima, repeticiones,
+# pausas entre comandos, giro mínimo que tiene que informar la IMU, PPR
+# nominal y rango aceptado de la escala del gyro.
+CALIB_POLL_S = 0.03
+CALIB_REST_WINDOW_S = 0.8
+CALIB_MARKER_LOST_S = 3.0
+CALIB_SETTLE_S = 2.0
+CALIB_MIN_MANEUVER_S = 1.5
+CALIB_REPETITIONS = 3
+CALIB_SHORT_PAUSE_S = 0.3
+CALIB_PAUSE_S = 0.5
+CALIB_MIN_IMU_TURN_DEG = 300
+CALIB_NOMINAL_PPR = 574.0
+YAW_SCALE_MIN = 0.9
+YAW_SCALE_MAX = 1.1
+# Comandos que guarda el historial de la consola.
+HISTORY_LENGTH = 1000
 
 
 def runOnThread(func):
@@ -95,7 +114,9 @@ def runOnThread(func):
     - callable: la función decorada; al llamarla arranca el hilo y lo devuelve.
     """
     def wrapper(*args, **kwargs):
+        """Arranca el hilo con los argumentos de la llamada y lo devuelve."""
         def executeFunc():
+            """Cuerpo del hilo: la función decorada."""
             func(*args, **kwargs)
 
         thread = threading.Thread(target=executeFunc, daemon=True)
@@ -2617,7 +2638,15 @@ class Base(object):
     # =========================================================================
 
     def _calibOnMessage(self, message):
-        """Hook desde readUdpConnection: captura eventos del robot en calibración."""
+        """Anota los eventos del robot que se está calibrando.
+
+        La llama readUdpConnection con cada mensaje de ese robot: guarda el giro real
+        que midió la IMU, cuenta las maniobras completadas y marca si una se
+        interrumpió.
+
+        Parámetros:
+        - message (str): mensaje del robot.
+        """
         c = self._calib
         if c is None:
             return
@@ -2633,12 +2662,20 @@ class Base(object):
 
 
     def _calibSampleWindow(self, robotID, duration):
+        """Registra el ángulo acumulado y la posición del robot durante un tiempo.
+
+        El ángulo se desenrolla desde 0 (sin saltos de 360 a 0), mirando la cámara
+        cada CALIB_POLL_S.
+
+        Parámetros:
+        - robotID (str): ID del robot.
+        - duration (float): duración de la ventana, en s.
+
+        Retorna:
+        - tuple: (muestras [(t, ángulo_acumulado, x, y)], ángulo acumulado, último
+          ángulo leído), para poder seguir desenrollando en la ventana siguiente.
         """
-        Muestrea el ángulo ArUco (unwrap continuo desde 0) y la posición durante
-        `duration` segundos. Retorna (samples, accum, prevAngle) para encadenar
-        ventanas consecutivas sin perder la continuidad del unwrap.
-        """
-        samples = []          # (t, angleAcumulado, x, y)
+        samples = []
         t0 = time.time()
         accum, prevAngle = 0.0, None
         while time.time() - t0 < duration:
@@ -2654,18 +2691,28 @@ class Base(object):
                     accum += d
                 prevAngle = a
                 samples.append((time.time(), accum, x, y))
-            time.sleep(0.03)
+            time.sleep(CALIB_POLL_S)
         return samples, accum, prevAngle
 
 
     def _calibManeuver(self, robotID, robotIP, instruction, timeout=60):
-        """
-        Mide una maniobra contra la cámara: captura baseline con el robot quieto,
-        envía el comando, trackea hasta que queda quieto de nuevo.
+        """Mide una maniobra con la cámara.
 
-        Retorna (deltaAngle, x0, y0, x1, y1) o None si falla (marker perdido,
-        timeout o maniobra interrumpida). Los extremos son promedios de ventanas
-        de reposo (≈0.8s), inmunes al jitter de ArUco.
+        Toma una ventana de CALIB_REST_WINDOW_S con el robot quieto, manda la
+        instrucción y sigue el movimiento, desenrollando el ángulo, hasta que el robot
+        informa que terminó (con sus correcciones) y pasan CALIB_SETTLE_S sin eventos.
+        Los extremos son promedios de ventanas quietas, así el temblor del ArUco se
+        cancela. Falla si la maniobra se interrumpe, si el marcador se pierde más de
+        CALIB_MARKER_LOST_S o si se pasa el tiempo.
+
+        Parámetros:
+        - robotID (str): ID del robot.
+        - robotIP (str): IP del robot.
+        - instruction (str): la maniobra (TURN|360, MOVE|500...).
+        - timeout (float): tiempo máximo de la maniobra, en s.
+
+        Retorna:
+        - tuple: (giro_grados, x0, y0, x1, y1), o None si falló.
         """
         c = self._calib
         c['imuReals'] = []
@@ -2674,19 +2721,18 @@ class Base(object):
         c['lastEvent'] = time.time()
 
         def windowMean(window):
+            """Promedio de ángulo, x e y de una ventana de muestras."""
             n = len(window)
             return (sum(s[1] for s in window) / n,
                     sum(s[2] for s in window) / n,
                     sum(s[3] for s in window) / n)
 
-        # 1) Baseline ANTES de enviar el comando (robot quieto)
-        base, accum, prevAngle = self._calibSampleWindow(robotID, 0.8)
+        base, accum, prevAngle = self._calibSampleWindow(robotID, CALIB_REST_WINDOW_S)
         if not base:
             print('[Calib] Robot no visible al capturar baseline — abortando')
             return None
         a0, x0, y0 = windowMean(base)
 
-        # 2) Enviar comando y trackear el movimiento, continuando el unwrap
         self.sendInstruction(robotIP, [instruction], False)
         samples = []
         t0 = time.time()
@@ -2709,36 +2755,45 @@ class Base(object):
             if c['aborted']:
                 print('[Calib] Maniobra interrumpida (obstáculo/failsafe) — abortando')
                 return None
-            if now - lastSeen > 3.0:
+            if now - lastSeen > CALIB_MARKER_LOST_S:
                 print('[Calib] Marker perdido >3s — abortando')
                 return None
             if now - t0 > timeout:
                 print('[Calib] Timeout de maniobra — abortando')
                 return None
 
-            # Fin: la maniobra (y su corrección) reportó completado, sin eventos
-            # nuevos hace 2s, y llevamos >1.5s desde el envío
             if (c['completions'] > 0 and c['completions'] >= len(c['imuReals'])
-                    and now - c['lastEvent'] > 2.0 and now - t0 > 1.5):
+                    and now - c['lastEvent'] > CALIB_SETTLE_S and now - t0 > CALIB_MIN_MANEUVER_S):
                 break
-            time.sleep(0.03)
+            time.sleep(CALIB_POLL_S)
 
-        last = [s for s in samples if samples[-1][0] - s[0] <= 0.8]
+        last = [s for s in samples if samples[-1][0] - s[0] <= CALIB_REST_WINDOW_S]
         a1, x1, y1 = windowMean(last)
         return (a1 - a0, x0, y0, x1, y1)
 
 
     @runOnThread
     def startCalibration(self, robotID):
-        """
-        Rutina de calibración completa de un robot usando la cámara como patrón:
+        """Calibra un robot usando la cámara como patrón (BASE.CALIBRATE|id).
 
-        Fase 1 (gyro): YAW_SCALE=1.0 temporal, 3×TURN|360, escala = giro físico
-                       (ArUco) / giro reportado (IMU) → NAV_CONFIG|YAW_SCALE|x|SAVE
-        Fase 2 (encoders): PPR nominal temporal, 3×MOVE|500 (con TURN|180 entre
-                       avances), PPR = nominal × comandado/medido → SETPPR|x|SAVE
+        Corre en un hilo. Durante la rutina enmascara los tres sensores de obstáculo,
+        porque una evasión la abortaría, y al final los reactiva.
 
-        Requiere: robot visible, área despejada (una evasión aborta la rutina).
+        Fase 1, escala del gyro: con YAW_SCALE en 1, da CALIB_REPETITIONS vueltas de
+        360 grados; la escala es el giro que midió la cámara sobre el que informó la
+        IMU, y se guarda con NAV_CONFIG|YAW_SCALE|x|SAVE si cae entre YAW_SCALE_MIN y
+        YAW_SCALE_MAX.
+
+        Fase 2, pulsos por revolución: con el PPR nominal, avanza 500 mm
+        CALIB_REPETITIONS veces (dando media vuelta entre avances para no salirse del
+        área); el PPR es el nominal por lo pedido sobre lo medido, y se guarda con
+        SETPPR|x|SAVE si cae en el mismo rango que acepta el firmware. El avance
+        mínimo solo detecta que el robot no se movió o se perdió el marcador: no acota
+        el PPR, porque un robot con PPR real alto avanza poco a propósito en esta fase.
+
+        Parámetros:
+        - robotID (str): ID del robot; tiene que estar a la vista y con el área
+          despejada.
         """
         if self._calib is not None:
             print('[Calib] Ya hay una calibración activa')
@@ -2751,42 +2806,30 @@ class Base(object):
             return
 
         robotIP = self.robots[robotID].IP
-        nominalPPR = 574.0
-        # Rango aceptado del PPR calculado: el MISMO que valida el firmware en
-        # SETPPR (100-5000). Antes era [400,800] y rechazaba robots legítimos —
-        # hay unidades cuya relación de engranes calibra por encima de 800.
+        nominalPPR = CALIB_NOMINAL_PPR
         minPPR, maxPPR = 100.0, 5000.0
-        # Avance mínimo para dar la maniobra por buena. Solo sirve para detectar
-        # "no se movió" / marker perdido, y NO debe acotar el PPR: durante la
-        # fase 2 el robot corre con el PPR nominal, así que uno cuyo PPR real sea
-        # alto avanza poco a propósito (mide 500·nominal/real ≈ 250mm si el real
-        # es ~1150). Con el mínimo viejo de 250mm esos robots se rechazaban por
-        # la razón equivocada, culpando al avance en vez del rango.
         minCalibDistance = 100.0
         self._calib = {'robotID': robotID, 'imuReals': [], 'completions': 0,
                        'aborted': False, 'lastEvent': time.time()}
         try:
             print(f'[Calib] === Calibrando robot {robotID} ({self.robots[robotID].name}) ===')
             self.sendInstruction(robotIP, ['CONFIG|DEBUG|1'], False)
-            time.sleep(0.3)
-            # Desactivar los 3 IR: durante la calibración no queremos NINGUNA
-            # evasión (el IR izquierdo fantasma o un reflejo abortarían la rutina)
+            time.sleep(CALIB_SHORT_PAUSE_S)
             for s in ('L', 'R', 'C'):
                 self.sendInstruction(robotIP, [f'SENSOR_MASK|{s}|1'], False)
             print('[Calib] Sensores IR desactivados durante la rutina')
-            time.sleep(0.5)
+            time.sleep(CALIB_PAUSE_S)
 
-            # --- Fase 1: escala del gyro ---
             self.sendInstruction(robotIP, ['NAV_CONFIG|YAW_SCALE|1.0'], False)
-            time.sleep(0.5)
+            time.sleep(CALIB_PAUSE_S)
             camTotal, imuTotal = 0.0, 0.0
-            for n in range(3):
+            for n in range(CALIB_REPETITIONS):
                 result = self._calibManeuver(robotID, robotIP, 'TURN|360')
                 if result is None:
                     return
                 deltaCam = result[0]
                 deltaImu = sum(self._calib['imuReals'])
-                if abs(deltaImu) < 300:
+                if abs(deltaImu) < CALIB_MIN_IMU_TURN_DEG:
                     print(f'[Calib] IMU reportó {deltaImu:.1f}° (esperado ~360) — abortando')
                     return
                 camTotal += deltaCam
@@ -2794,18 +2837,17 @@ class Base(object):
                 print(f'[Calib] Giro {n+1}/3: cámara={deltaCam:+.1f}° IMU={deltaImu:+.1f}°')
 
             yawScale = camTotal / imuTotal
-            if not 0.9 <= yawScale <= 1.1:
+            if not YAW_SCALE_MIN <= yawScale <= YAW_SCALE_MAX:
                 print(f'[Calib] yaw_scale={yawScale:.4f} fuera de rango [0.9,1.1] — abortando')
                 return
             self.sendInstruction(robotIP, [f'NAV_CONFIG|YAW_SCALE|{yawScale:.4f}|SAVE'], False)
             print(f'[Calib] ✓ yaw_scale={yawScale:.4f} guardado en flash')
-            time.sleep(0.5)
+            time.sleep(CALIB_PAUSE_S)
 
-            # --- Fase 2: PPR de encoders ---
             self.sendInstruction(robotIP, [f'SETPPR|{nominalPPR:.0f}|TEMP'], False)
-            time.sleep(0.5)
+            time.sleep(CALIB_PAUSE_S)
             distances = []
-            for n in range(3):
+            for n in range(CALIB_REPETITIONS):
                 result = self._calibManeuver(robotID, robotIP, 'MOVE|500')
                 if result is None:
                     return
@@ -2817,7 +2859,6 @@ class Base(object):
                     return
                 distances.append(dist)
                 print(f'[Calib] Avance {n+1}/3: cámara={dist:.1f}mm')
-                # Volver sobre sus pasos para no salir del área (yaw ya calibrado)
                 result = self._calibManeuver(robotID, robotIP, 'TURN|180')
                 if result is None:
                     return
@@ -2832,8 +2873,6 @@ class Base(object):
             print(f'[Calib] ✓ PPR={newPPR:.1f} guardado en flash (medido {measured:.1f}mm/500mm)')
             print(f'[Calib] === Robot {robotID} calibrado: yaw_scale={yawScale:.4f}, PPR={newPPR:.1f} ===')
         finally:
-            # Reactivar IR (default firmware). El IR izquierdo fantasma sigue
-            # presente: re-enviar SENSOR_MASK|L|1 si se va a navegar tras calibrar.
             for s in ('L', 'R', 'C'):
                 self.sendInstruction(robotIP, [f'SENSOR_MASK|{s}|0'], False)
             print('[Calib] Sensores IR reactivados (re-enviar SENSOR_MASK|L|1 si hace falta)')
@@ -2841,11 +2880,18 @@ class Base(object):
 
 
     def _completer(self, texto, estado):
-        """Autocompletado por TAB, sensible a en qué parte del comando estás.
+        """Autocompletado por TAB según la parte del comando que se está escribiendo.
 
-        readline parte la línea por sus delimitadores; acá se los quitamos todos
-        (delims = '') para recibir la línea entera y decidir según tenga punto o
-        no. Sin eso, el '.' y el '|' cortan el token y las opciones salen mal.
+        readline recibe la línea entera (sin delimitadores), así el punto y la barra
+        no cortan el token. Sin punto completa destinos; con punto, verbos del destino;
+        en los argumentos no completa, pero muestra la forma esperada.
+
+        Parámetros:
+        - texto (str): lo que se está completando.
+        - estado (int): índice de la opción que pide readline.
+
+        Retorna:
+        - str: la opción, o None cuando no quedan más.
         """
         linea = readline.get_line_buffer().lstrip()
         if '.' not in linea:
@@ -2856,8 +2902,6 @@ class Base(object):
             destino, resto = linea.split('.', 1)
             tabla = _BASE_CMDS if destino.upper() == 'BASE' else _ROBOT_CMDS
             if '|' in resto:
-                # Ya está en los argumentos: no hay nada que completar, pero se
-                # muestra la forma esperada como recordatorio.
                 verbo = resto.split('|', 1)[0].upper()
                 if verbo in tabla and estado == 0:
                     sys.stdout.write(f'\n  {verbo}|{tabla[verbo]}\n')
@@ -2871,23 +2915,26 @@ class Base(object):
 
 
     def _setupReadline(self):
-        """Completado por TAB + historial que sobrevive entre corridas."""
+        """Activa el autocompletado por TAB y el historial de comandos.
+
+        El historial se guarda en ~/.attabot_history, hasta HISTORY_LENGTH comandos,
+        y sobrevive entre corridas.
+        """
         self._histPath = os.path.join(os.path.expanduser('~'),
                                       '.attabot_history')
         try:
             readline.read_history_file(self._histPath)
         except (OSError, PermissionError):
-            pass                      # primera corrida: todavía no existe
-        readline.set_history_length(1000)
+            pass
+        readline.set_history_length(HISTORY_LENGTH)
         readline.set_completer(self._completer)
-        readline.set_completer_delims('')     # la línea entera es el token
+        readline.set_completer_delims('')
         readline.parse_and_bind('tab: complete')
 
 
     @runOnThread
     def inputInstruction(self):
-        """
-        Maneja la entrada de instrucciones desde la consola en tiempo real.
+        """Lee comandos de la consola y los ejecuta (corre en un hilo).
 
         Gramática: DESTINO.VERBO|arg|arg
             BASE.<verbo>       lo ejecuta la Base (BASE.HELP los lista)
@@ -2895,21 +2942,19 @@ class Base(object):
             BROADCAST.<verbo>  se envía a todos         — BROADCAST.DISPERSE|600
             BREAK              termina la corrida
 
-        TAB autocompleta destinos y verbos. Las formas viejas verbo-primero
-        (CALIBRATE.1, GOTO.1 x y) siguen aceptándose con un aviso.
+        HELP se acepta también sin prefijo. TAB autocompleta. Si se cierra la entrada
+        estándar (la Base se lanzó sin consola) es como BREAK.
         """
         self._setupReadline()
         while True:
             try:
                 instructionRaw = input('> ').strip()
             except EOFError:
-                break   # stdin cerrado (proceso lanzado sin consola) = BREAK
+                break
             if not instructionRaw:
                 continue
             if instructionRaw == 'BREAK':
                 break
-            # 'HELP' suelto es lo que uno teclea cuando no se acuerda de nada,
-            # y es justo el momento en que exigirle el prefijo es más inútil.
             if instructionRaw.upper().split('|')[0] == 'HELP':
                 self._dispatchBase(instructionRaw, print)
                 continue
@@ -2930,16 +2975,16 @@ class Base(object):
         self.threadInputAlive = False
 
     def dispatch(self, robotId, instruction, log=print):
-        """Ejecuta un 'robotId.instrucción' venga de donde venga.
+        """Ejecuta un comando 'destino.instrucción', venga de la consola o de la GUI.
 
-        La consola y la GUI comparten este método a propósito. Antes cada una
-        tenía su propia cadena de if/elif sobre el mismo formato, y la de la GUI
-        ya se había quedado atrás: entendía BROADCAST, CONGREGATION, GOTO y
-        STATUS, pero no FORMATION, CALIBRATE ni OCCLUDE. Nadie lo notaba porque
-        quien usa la GUI termina tecleando el comando crudo.
+        Las dos comparten este método, así no hay dos despachadores que se
+        desincronicen; solo cambia a dónde van los mensajes (log). Antes de mandar a
+        un robot avisa si el destino cae fuera de la cámara o si el verbo no existe.
 
-        `log` es lo único que cambia entre las dos caras: la consola imprime y la
-        GUI emite una señal hacia su panel de mensajes.
+        Parámetros:
+        - robotId (str): destino: ID de robot, BROADCAST o BASE.
+        - instruction (str): la instrucción.
+        - log (callable): dónde mostrar los mensajes.
         """
         robotId, instruction = self._normalizeCommand(robotId, instruction, log)
 
@@ -2960,16 +3005,14 @@ class Base(object):
 
 
     def _warnUnknownVerb(self, instruction, log):
-        """Avisa antes de mandar un verbo que el firmware no va a reconocer.
+        """Avisa si el verbo no es un comando del firmware.
 
-        El firmware descarta en SILENCIO lo que no entiende: no contesta nada, y
-        el robot simplemente no hace nada. Eso ya costó tiempo con un
-        'MVE1.MOVE1.MOVE|500' del 05-08 que parecía un robot colgado. Con GOTO,
-        POSITIONGT y BUG2 recién retirados, teclearlos por costumbre es
-        probable, así que conviene decirlo en vez de dejar el silencio.
+        El firmware descarta en SILENCIO lo que no entiende, y el robot parece colgado.
+        Solo avisa y se envía igual, por si el firmware es más nuevo que la tabla.
 
-        Solo avisa: igual se envía, porque la tabla podría quedar corta frente a
-        un firmware más nuevo y bloquear no seria peor que el silencio.
+        Parámetros:
+        - instruction (str): la instrucción.
+        - log (callable): dónde mostrar el aviso.
         """
         verbo = instruction.split('|')[0].strip().upper()
         if verbo and verbo not in _ROBOT_CMDS:
@@ -2980,9 +3023,16 @@ class Base(object):
     def _normalizeCommand(self, target, instruction, log):
         """Traduce las formas viejas verbo-primero a la gramática DESTINO.VERBO.
 
-        'CALIBRATE.1' y 'GOTO.1 1200 850' ponían el VERBO donde ahora va el
-        DESTINO. Se aceptan igual para no romper la memoria muscular a mitad de
-        sesión, pero avisan una vez por verbo y traducen a la forma canónica.
+        'CALIBRATE.1' ponía el verbo donde ahora va el destino. Se acepta igual y avisa
+        una vez por verbo.
+
+        Parámetros:
+        - target (str): lo que vino antes del punto.
+        - instruction (str): lo que vino después.
+        - log (callable): dónde mostrar el aviso.
+
+        Retorna:
+        - tuple: (destino, instrucción) en la forma canónica.
         """
         if target in self.robots or target not in _LEGACY_VERBS:
             return target, instruction
@@ -2997,11 +3047,18 @@ class Base(object):
 
 
     def _dispatchBase(self, instruction, log):
-        """Comandos que ejecuta la Base (no viajan por UDP tal cual)."""
+        """Ejecuta un comando de la Base: HELP, STATUS, CALIBRATE, CONGREGATION,
+        FORMATION, AI, AI_OK u OCCLUDE.
+
+        Parámetros:
+        - instruction (str): 'VERBO|arg|arg'.
+        - log (callable): dónde mostrar los mensajes.
+        """
         parts = [p.strip() for p in instruction.split('|')]
         verbo, args = parts[0].upper(), [p for p in parts[1:] if p != '']
 
         def formato():
+            """Muestra la forma correcta del verbo."""
             log(f'Formato: BASE.{verbo}|{_BASE_CMDS.get(verbo, "")}')
 
         if verbo == 'HELP':
@@ -3038,8 +3095,6 @@ class Base(object):
                 formato()
 
         elif verbo == 'FORMATION':
-            # startFormation sigue parseando por espacios; se traduce acá para
-            # que el vocabulario del operador sea uniforme con '|'.
             if len(args) < 2:
                 return formato()
             self.startFormation(' '.join(args))
@@ -3047,7 +3102,6 @@ class Base(object):
         elif verbo == 'AI':
             if not args:
                 return formato()
-            # La frase puede traer comas o puntos; solo '|' la habría cortado.
             self._proponerAI(' '.join(args), log)
 
         elif verbo == 'AI_OK':
@@ -3071,14 +3125,19 @@ class Base(object):
 
     @runOnThread
     def _proponerAI(self, frase, log):
-        """Pide al modelo local el comando para 'frase' y lo deja pendiente.
+        """Le pide al modelo local el comando para una frase y lo deja pendiente
+        (BASE.AI).
 
-        En un hilo porque la primera llamada tarda hasta 20 s (carga el modelo
-        en la GPU): desde la GUI eso congelaba la ventana. BASE.STATUS se
-        ejecuta directo porque solo lee; todo lo que mueve robots espera
-        BASE.AI_OK.
+        Corre en un hilo porque la primera llamada tarda mientras carga el modelo, y
+        desde la GUI congelaba la ventana. BASE.STATUS se ejecuta directo porque solo
+        lee; todo lo que mueve robots espera BASE.AI_OK. El módulo del agente se
+        importa acá para que la Base funcione sin Ollama.
+
+        Parámetros:
+        - frase (str): la orden en lenguaje natural.
+        - log (callable): dónde mostrar los mensajes.
         """
-        import agente                    # diferido: la Base anda sin Ollama
+        import agente
         ids = sorted(self.robots, key=lambda r: int(r) if r.isdigit() else r)
         poses = {}
         for rid in ids:
@@ -3108,7 +3167,13 @@ class Base(object):
 
 
     def _printHelp(self, verbo, log):
-        """Ayuda desde el mismo vocabulario que alimenta el autocompletado."""
+        """Muestra la ayuda de comandos, desde el mismo vocabulario del
+        autocompletado.
+
+        Parámetros:
+        - verbo (str): verbo del que mostrar la forma, o None para la lista completa.
+        - log (callable): dónde mostrar la ayuda.
+        """
         if verbo:
             if verbo in _BASE_CMDS:
                 log(f'BASE.{verbo}|{_BASE_CMDS[verbo]}')
@@ -3142,21 +3207,18 @@ base = Base()
 
 
 def main():
-    """
-    Uso:
-        python AttaBot_Base.py               # modo lab (cámara C920 + WiFi)
-        python AttaBot_Base.py --sim         # visión y robots desde Webots
-        python AttaBot_Base.py --sim --headless   # sin ventana de debug
-        python AttaBot_Base.py --sim --robots 2   # sin prompt interactivo
+    """Arranca la Base desde la línea de comandos.
 
-    En modo sim: iniciar la base ANTES que Webots (la base toma el puerto 6060
-    y base_camera.py, al encontrarlo ocupado, entra en modo solo-cámara).
+    Uso:
+        python AttaBot_Base.py                    # laboratorio (cámara + WiFi)
+        python AttaBot_Base.py --sim              # visión y robots desde Webots
+        python AttaBot_Base.py --sim --headless   # sin ventana de depuración
+        python AttaBot_Base.py --sim --robots 2   # sin preguntar la cantidad
+
+    En simulación la Base se inicia ANTES que Webots (ver configUdp). Las rutas
+    del programa son relativas, así que primero se cambia al directorio del
+    script: se puede lanzar desde cualquier lado sin desparramar los logs.
     """
-    # Las rutas del programa son relativas (configSystem.json y los directorios
-    # Videos/PositionLogs/ConsoleLogs/Logs), asi que la base solo corria desde
-    # Base/. Anclarlas al directorio del script deja lanzarla desde cualquier
-    # lado: sin esto, correrla desde la raiz del repo no fallaba al escribir sino
-    # que os.makedirs creaba los directorios ahi y desparramaba la corrida.
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
     configurationFilePath = 'configSystem.json'
