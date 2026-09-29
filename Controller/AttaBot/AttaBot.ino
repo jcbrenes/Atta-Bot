@@ -79,6 +79,20 @@ const uint8_t wifiStatusUnknown = 255;
 const uint8_t wifiStatusLastKnown = 6;
 const unsigned int localPort = 6060;
 char receivedPacket[255];
+// WAIT y RANDOMW llegan en segundos.
+const int millisecondsPerSecond = 1000;
+// Al arrancar una conducta de enjambre cada robot espera esto por su id antes
+// de pedir la pose, para no pedirla todos en el mismo instante.
+const int startStaggerMsPerId = 200;
+// El lider difunde su pose a lo sumo cada leaderCastIntervalMs y la manda dos
+// veces, separadas por leaderCastRepeatDelayUs, porque UDP puede perder una.
+const unsigned long leaderCastIntervalMs = 250;
+const unsigned int leaderCastRepeatDelayUs = 500;
+// Pausa antes de responder OBSTACLE_DETECTED, que tambien se manda dos veces.
+const unsigned int obstacleReplyDelayUs = 800;
+// Rango valido de pulsos por revolucion para SETPPR.
+const float pprMin = 100;
+const float pprMax = 5000;
 
 // Constantes del robot
 float pulsesPerRev = 574;
@@ -219,6 +233,13 @@ float arenaHeightMm = 1750.0f;
 const int navSettleWaitMs = 300;
 const float navSegmentFraction = 0.9f;
 const float navMinSegmentMm = 10.0f;
+// Rango del tramo de navegacion que aceptan GT y NAV_CONFIG|SEGMENT_DIST.
+const float navSegmentMinMm = 50;
+const float navSegmentMaxMm = 400;
+// Rango del radio del anillo de congregacion (NAV_CONFIG|PARKING_DIST y el
+// radio forzado de MEET).
+const float parkingDistMinMm = 150.0f;
+const float parkingDistMaxMm = 600.0f;
 
 // Dispersion: histeresis de ~2 sigma del jitter ArUco para que el ruido no
 // des-satisfaga a un robot ya ubicado; margen dentro del cual un vecino de menor
@@ -232,6 +253,8 @@ const float disperseHopMm = 450.0f;
 const float disperseMinHopMm = 100.0f;
 const float disperseWallWeight = 0.5f;
 const float disperseWallClearCapMm = 300.0f;
+// Separacion objetivo de DISPERSE cuando no se indica.
+const float disperseDefaultTargetMm = 600.0f;
 
 // Valor de arranque para buscar un minimo de distancias: mayor que cualquiera.
 const float largeDistanceMm = 1.0e12f;
