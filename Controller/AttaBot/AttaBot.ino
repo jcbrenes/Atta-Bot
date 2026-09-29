@@ -1,12 +1,9 @@
 #include "utils.h"
-// Versiones con las que se compila hoy (2026-07-29), sobre ESP32 Arduino core
-// 3.3.11. Actualizarlas al subir una librería: cuando el comentario miente, un
-// cambio de librería se confunde con una falla de hardware.
-// Ya no está ESP32Servo — el servo frontal se retiró (2026-07-29, no se usaba)
-// porque su PWM a 50Hz/10-bit se llevaba el mux de reloj del LEDC y dejaba a
-// los motores sin PWM: el robot no giraba ni avanzaba. Si algún día vuelve un
-// servo, leer primero Controller/Readme.md — necesita 16 bits de ancho de
-// timer y ESP32Servo 3.2.1 no deja ponérselos (attach() pisa el default).
+// Versiones con las que se compila, sobre ESP32 Arduino core 3.3.11.
+// Actualizarlas al subir una librería: si el comentario miente, un cambio de
+// librería se confunde con una falla de hardware. El servo frontal se retiró
+// porque su PWM se llevaba el reloj del LEDC y dejaba a los motores sin PWM; si
+// vuelve un servo, leer antes Controller/Readme.md.
 #include <Adafruit_APDS9960.h> // v1.3.1
 #include <ArduinoOTA.h>
 #include <FastLED.h>    // v3.10.5
@@ -85,7 +82,8 @@ char receivedPacket[255];
 
 // Constantes del robot
 float pulsesPerRev = 574;
-const float wheelCircumference = PI * 44.5;
+const double wheelDiameterMm = 44.5;
+const float wheelCircumference = PI * wheelDiameterMm;
 float millimetersPerPulse = wheelCircumference / pulsesPerRev;
 // Los dos se ajustan en vivo desde la Base y se persisten: la media distancia
 // entre ruedas con NAV_CONFIG|WHEEL_DIST y la escala del gyro con
@@ -94,29 +92,31 @@ float millimetersPerPulse = wheelCircumference / pulsesPerRev;
 float centerToWheelDistance = 41.5;
 float yawScale = 1.0f;
 
-// NO USAR radians() EN ESTE SKETCH — usar DegToRad/DegToArc.
+//******************************************************************************
+// Convierte grados a radianes.
 //
-// FastLED hace `#undef radians` (fl/stl/undef.h) y después `using fl::radians`
-// (FastLED.h:226), así que radians() no es la macro de Arduino sino esto:
-//     template<typename T> constexpr T radians(T deg) {
-//         return deg * static_cast<T>(0.017453292519943295);
-//     }
-// La constante se castea al TIPO DEL ARGUMENTO. Con un ángulo entero,
-// static_cast<int>(0.01745…) es 0, así que radians(180) devuelve 0 y el giro
-// queda en un no-op silencioso. Con float anda bien, y de ahí el cuadro que
-// costó semanas: el robot navegaba hacia el objetivo (nav usa floats) pero no
-// esquivaba obstáculos (`int avoidanceAngle`), el RANDOM_WALK no giraba y
-// TURN|grados no hacía nada en ningún robot. Llegó con FastLED 3.10.5
-// (2026-07-27); antes la macro de Arduino promovía todo a double.
-// Estos helpers usan la constante literal en float y toman float a propósito:
-// fuerzan la promoción en el call site y no dependen ni de FastLED ni de
-// DEG_TO_RAD. Diagnosticado el 2026-07-29, ver Controller/Readme.md.
+// NO usar radians() en este sketch: FastLED la reemplaza por una plantilla que
+// castea la constante al TIPO del argumento, asi que con un entero devuelve 0 y
+// los giros quedan en nada sin ningun aviso (detalle en Controller/Readme.md).
+// Esta funcion toma float a proposito para forzar la promocion en la llamada.
+//
+// @param degrees Angulo en grados.
+//
+// @return El angulo en radianes.
+//******************************************************************************
 inline float DegToRad(float degrees) {
 	return degrees * 0.017453292519943295f;
 }
 
-// Grados de giro en el lugar → arco (mm) que recorre cada rueda. Única vía
-// permitida para esa conversión, que antes vivía repetida en 9 lugares.
+//******************************************************************************
+// Convierte un giro en el lugar al arco que recorre cada rueda.
+//
+// Es la unica via permitida para esta conversion.
+//
+// @param degrees Giro en grados; positivo es antihorario.
+//
+// @return Arco de cada rueda, en mm.
+//******************************************************************************
 inline float DegToArc(float degrees) {
 	return DegToRad(degrees) * centerToWheelDistance;
 }
@@ -127,13 +127,17 @@ const float samplingTimeS = samplingTime * 0.001;
 const unsigned int steadyStateTime = 800;
 const float distanceOffset = 1 * millimetersPerPulse;
 const float baseSpeed = millimetersPerPulse / samplingTimeS;
-const float maxSpeed = baseSpeed * 5;
+// La velocidad maxima es este multiplo de un pulso por periodo de muestreo.
+const int maxSpeedFactor = 5;
+const float maxSpeed = baseSpeed * maxSpeedFactor;
 const float minSpeed = 12;
 const int speedReductionThreshold = 16;
 
 // Control PID
 const int maxPWMValue = (1 << pwm_resolution) - 1;
-const int minPWMValue = maxPWMValue * 0.20;
+// Fraccion del PWM maximo por debajo de la cual los motores no arrancan.
+const double minPwmFraction = 0.20;
+const int minPWMValue = maxPWMValue * minPwmFraction;
 pidConstants pidSpeed(110, 375, 2);
 kalmanFilter kfPID(6.0, 1.0, 1.0);
 
@@ -252,38 +256,21 @@ const int rwMoveProbability = 70;
 const int rwIndexSpread = 10;
 enum possibleDirections { TURN_POS = 0, MOVE_FORWARD, TURN_NEG };
 
-// Filtro de plausibilidad fisica de la pose que manda la camara.
-//
-// Antes era un umbral fijo —500mm y 179°— sin mirar cuanto tiempo habia pasado
-// entre lecturas, y eso esta mal por los dos lados: con POSE a 20Hz un misread
-// de 400mm entre dos cuadros de 50ms pasaba limpio (el robot habria tenido que
-// ir a 8 m/s), y despues de una oclusion de 15s habria rechazado un avance
-// perfectamente legitimo. Lo imposible no es "moverse mucho", es moverse mas
-// rapido de lo que el robot puede.
-//
-// El tope sale de la maquina: maxSpeed son ~122 mm/s (baseSpeed*5) y un giro en
-// el sitio ronda los 140 °/s. Los margenes cubren la dispersion de calibracion
-// entre robots (el PPR varia ~8%) y el jitter del ArUco, que a dt chico domina:
-// 16mm de temblor en 50ms parecen 320 mm/s.
-//
-// Medido sobre los reenganches del 13-08: los misreads implicaban de 180 a 650
-// mm/s, contra un maximo real de 122. Ver Base/herramientas/analyze_logs.py --ekf.
-// El margen aditivo NO es cosmético: a dt corto es el que manda. Entre dos
-// cuadros consecutivos (50ms) el término de velocidad aporta 8mm, así que quien
-// decide es el margen, y ahí lo que se mide no es movimiento sino la cola del
-// jitter del ArUco. Replayando las 99323 poses del 13-08: con 40mm el gate
-// rechazaba el 2.06% y un tercio de esos rechazos quedaba a menos de 1.2× del
-// límite —o sea, discutibles—; con 60mm cae al 1.19% y sigue atrapando los
-// saltos gruesos. Sobre-rechazar cuesta 50ms en el camino de POSE (llega otra
-// enseguida) pero 1.5s en el de REQUEST_POSITION, que espera el timeout.
-const float plausibleSpeedMms = 160.0;   // mm/s — maxSpeed + 30%
-const float plausibleTurnDps  = 200.0;   // °/s  — giro en el sitio + 40%
+// Filtro de plausibilidad fisica de la pose que manda la camara: se rechaza lo
+// que exigiria moverse mas rapido de lo que el robot puede, con el tiempo real
+// entre lecturas. El tope es la velocidad maxima (unos 122 mm/s) mas 30% y el
+// giro en el sitio (unos 140 grados/s) mas 40%, para cubrir la dispersion de
+// calibracion entre robots. El margen fijo cubre el temblor del ArUco, que entre
+// dos cuadros seguidos es lo que decide. Los valores se ajustaron repitiendo las
+// poses grabadas (ver Base/herramientas/analyze_logs.py --ekf).
+const float plausibleSpeedMms = 160.0;
+const float plausibleTurnDps  = 200.0;
 const float poseJitterMm      = 60.0;
 const float poseJitterDeg     = 30.0;
 // Si lo imposible persiste mas de esto, el que esta mal es el modelo interno
 // (robot movido a mano, cambio de origen) y hay que re-sincronizar. Va por
-// TIEMPO y no por cantidad de rechazos: a 20Hz, tres rechazos son 150ms y la
-// camara ni alcanza a recuperarse.
+// tiempo y no por cantidad de rechazos, para darle a la camara tiempo de
+// recuperarse.
 const unsigned long maxPoseRejectMs = 1000;
 unsigned long poseRejectSinceMs = 0;
 unsigned long lastPoseAcceptMs = 0;
@@ -372,16 +359,11 @@ const int searchEvadeAdvanceMm = 150;
 const float searchObjectAheadMm = 100.0f;
 const unsigned long searchPatrolDurationMs = 600000;
 
-// Exposicion del canal de COLOR del APDS9960: ganancia (1/4/16/64x) y tiempo de
-// integracion en ms. El begin() de la libreria arranca en 4x y 10ms, y con eso
-// la arena da C≈30 sobre un fondo de escala de 65535: a ese nivel una cuenta es
-// el 10% del valor y las razones entre canales con las que decide MatchColor
-// son ruido de cuantizacion. Se barren en vivo con COLOR_READ|<ganancia>|<ms>.
-// NO tocan la proximidad, que corre por otro registro (PGAIN).
-// Medido en la arena el 2026-08-13 sobre el obstaculo beige: 4x/10ms daba C≈30
-// (ruido puro), 16x/50ms da C≈760 y 64x/100ms da C≈6200 sobre 65535 — ~1% de
-// precision en las razones entre canales y todavia 10x de margen antes de
-// saturar. El sensor resulto lineal en la exposicion a un 3%.
+// Exposicion del canal de color del APDS9960: ganancia (1/4/16/64x) y tiempo de
+// integracion. Con el 4x/10 ms que deja begin() la arena da tan pocas cuentas
+// que las razones entre canales son ruido; 64x/100 ms da precision de ~1% y aun
+// deja margen antes de saturar. Se barre en vivo con COLOR_READ|ganancia|ms y no
+// afecta la proximidad, que usa otro registro.
 const uint8_t colorGainDefault = 64;
 const uint16_t colorIntegrationMsDefault = 100;
 // El tope de integracion no es el del chip (~709ms) sino el que HandleColorRead
@@ -396,30 +378,17 @@ const unsigned long colorReadTimeoutMarginMs = 100UL;
 uint8_t colorGain = colorGainDefault;
 uint16_t colorIntegrationMs = colorIntegrationMsDefault;
 
-// Balance de blancos del canal de color, POR ROBOT (COLOR_WB, persistido en
-// NVS). Cada canal se divide por lo que ESE sensor lee sobre el patron neutro
-// —el obstaculo beige de la arena—, con lo que el patron da (1,1,1) en todos y
-// un solo umbral vuelve a valer para la flota.
-//
-// Medido el 2026-08-13 con los 4 robots mirando el MISMO obstaculo desde casi
-// el MISMO punto (dispersion de luz 8.9%): la fraccion de azul iba de 0.239
-// (Atta_3) a 0.328 (Atta_2) — 37% entre piezas del mismo modelo y distinto
-// lote. Con eso Atta_3 daba el beige por ROJO (razon 1.518 contra el 1.5 de
-// umbral) de forma repetible, en dos exposiciones y dos posiciones.
-//
-// (0,0,0) = sin calibrar: MatchColor compara los canales crudos, como antes.
-//
-// OJO (2026-09-28): a la distancia de lectura (1-3 cm) el patron NO se repite.
-// Atta_2 en el mismo lugar, girado 90 grados, dio un patron 33% distinto en
-// R/G: lo que llega al sensor ahi es la luz que se cuela entre robot y objeto,
-// y depende de hacia donde mira. Sin una luz propia junto al sensor el balance
-// mete mas error que el sesgo que corrige; por ahora los robots van SIN el.
+// Balance de blancos del canal de color, por robot (COLOR_WB, en NVS): cada
+// canal se divide por lo que ese sensor lee sobre un patron neutro. Sirve para
+// corregir el sesgo de fabrica de cada pieza, pero a la distancia de lectura
+// (1-3 cm) el patron no se repite: depende de la luz que se cuela entre robot y
+// objeto, que cambia con hacia donde mira. Sin una luz propia junto al sensor
+// mete mas error del que corrige, asi que los robots van sin el. (0,0,0) = sin
+// calibrar: MatchColor compara los canales crudos.
 uint16_t colorWbR = 0, colorWbG = 0, colorWbB = 0;
 // Cuanto tiene que destacar un canal sobre los otros dos para dar el color por
-// bueno. Con el balance puesto, el neutro queda en 1.0 en los tres canales, asi
-// que este numero pasa a ser margen limpio sobre el fondo. Se ajusta en vivo
-// con COLOR_K (persistido en NVS): el 1.5 original se eligio sin datos, y el
-// 2026-09-28 el azul real de Atta_1 dio B/G 1.43-1.53 a distancia de lectura.
+// bueno. Se ajusta en vivo con COLOR_K (en NVS). Medido en crudo a distancia de
+// lectura, 1.5 separa rojo y verde en toda la flota; el azul de prueba no llega.
 const float colorMatchKDefault = 1.5f;
 // Por debajo de esta luz total (canal C) la proporcion entre canales es ruido.
 const uint16_t colorMinClear = 10;
@@ -433,12 +402,9 @@ LedController ledCtrl;
 unsigned long lastImuRead = 0;
 const unsigned long imuReadInterval = 20;
 
-// Reporte pasivo del EKF a la base, para VALIDARLO sin que controle nada.
-// El EKF corre siempre como observador (EKF_NAV arranca apagado), así que
-// mandando su pose se puede medir cuánto deriva contra el ArUco durante las
-// corridas normales: la base lo escribe en la misma fila del PositionLog que la
-// pose de cámara, y el error queda como una resta de columnas. Sin esto la única
-// forma de verlo era polear GET_STATUS a mano. 2Hz alcanza para medir deriva.
+// Reporte pasivo del EKF a la Base (EKF_POSE), para medir cuanto deriva contra
+// el ArUco durante las corridas normales sin que controle nada: la Base lo
+// escribe en la misma fila del PositionLog que la pose de camara.
 unsigned long lastEkfReport = 0;
 const unsigned long ekfReportInterval = 500;
 
@@ -446,8 +412,7 @@ const unsigned long ekfReportInterval = 500;
 // robot sigue con la pose del EKF en vez de abandonar la navegación. Se limita
 // por dos lados porque la odometría sola se degrada rápido: un tope de pasos
 // seguidos sin ver la cámara, y un tope de incertidumbre del propio filtro. Al
-// pasarse cualquiera de los dos el robot se detiene y avisa, que es lo honesto;
-// lo que no puede pasar es lo de antes, quedarse quieto al primer timeout.
+// pasarse cualquiera de los dos el robot se detiene y avisa.
 int blindNavSteps = 0;
 const int blindNavMaxSteps = 8;
 const float blindNavMaxSigma = 250.0f;
@@ -470,7 +435,8 @@ bool maskRightIR = false;
 bool maskCentralIR = false;
 // Umbral de proximidad del APDS9960 central (0..255, mayor = más cerca).
 // Configurable en vivo con SENSOR_THRESHOLD|C|<n>[|SAVE] y persistido en NVS.
-int centralIRThreshold = 2;
+const int centralIRThresholdDefault = 2;
+int centralIRThreshold = centralIRThresholdDefault;
 int cycleCounter = 0;
 volatile unsigned long leftObsStartTime = 0;
 volatile unsigned long rightObsStartTime = 0;
@@ -511,8 +477,7 @@ unsigned long imuTurnSettleUntil = 0;
 //   MaxCorrections tope de correcciones por giro, para no perseguir el ruido
 //                  del gyro indefinidamente.
 // La corrección del residuo se hace SIN brake-lead (imuTurnIsCorrection): en
-// arcos chicos el coast reservado se comía la corrección entera, y un comando
-// de -5.3° terminaba girando 0.8°.
+// arcos chicos el coast reservado se comería la corrección entera.
 const float imuTurnBrakeLead = 3.0f;
 const unsigned long imuTurnSettleMs = 400;
 const float imuTurnTolerance = 3.0f;
@@ -553,6 +518,25 @@ CRGB leds[NUM_LEDS];
 WiFiUDP udp;
 ICM_20948_I2C imu;
 Preferences preferences;
+
+// Arranque: puerto serie, retardo al azar para no pedir IP todos a la vez,
+// reloj del bus I2C, refresco maximo del LED, espera tras arrancar el APDS9960 y
+// el duty minimo con el que se verifica la frecuencia real del PWM.
+const unsigned long serialBaudRate = 115200;
+const unsigned long serialStartupDelayMs = 500;
+const long startupDelayMinMs = 100;
+const long startupDelayMaxMs = 2000;
+const uint32_t i2cClockHz = 400000;
+const uint16_t ledMaxRefreshHz = 120;
+const unsigned long frontSensorSettleMs = 200;
+const uint32_t pwmProbeDuty = 1;
+// Direcciones I2C conocidas (la IMU cambia segun el pin AD0) y el rango de
+// direcciones de 7 bits que barre I2CScan.
+const byte imuAddressAd0Low = 0x68;
+const byte imuAddressAd0High = 0x69;
+const byte apdsAddress = 0x39;
+const byte i2cFirstAddress = 1;
+const byte i2cAddressLimit = 127;
 
 // ============================================================================
 // DECLARACIONES FORWARD DE FUNCIONES
@@ -621,22 +605,32 @@ bool MatchColor(const char *target, uint16_t r, uint16_t g, uint16_t b,
 void SearchEvadeAndResume();
 
 // ============================================================================
-// INTERRUPCIONES (ISR)
+// DIAGNÓSTICO E INTERRUPCIONES (ISR)
 // ============================================================================
 
-// Barre el bus I2C y lista lo que responde. Diagnostico de banco: si la IMU o
-// el APDS9960 no arrancan, esto dice si el problema es el cable o la libreria.
+//******************************************************************************
+// Barre el bus I2C y lista por serie los dispositivos que responden.
+//
+// Diagnostico de banco: si la IMU o el APDS9960 no arrancan, dice si el problema
+// es el cable o la libreria, y marca las direcciones conocidas.
+//******************************************************************************
 void I2CScan() {
 	Serial.println("\n=== I2C SCAN ===");
 	int found = 0;
-	for (byte addr = 1; addr < 127; addr++) {
+	for (byte addr = i2cFirstAddress; addr < i2cAddressLimit; addr++) {
 		Wire.beginTransmission(addr);
 		byte error = Wire.endTransmission();
 		if (error == 0) {
 			Serial.printf("  Dispositivo en 0x%02X", addr);
-			if (addr == 0x68) Serial.print("  ← IMU (AD0=GND)");
-			if (addr == 0x69) Serial.print("  ← IMU (AD0=VCC)");
-			if (addr == 0x39) Serial.print("  ← APDS9960");
+			if (addr == imuAddressAd0Low) {
+				Serial.print("  ← IMU (AD0=GND)");
+			}
+			if (addr == imuAddressAd0High) {
+				Serial.print("  ← IMU (AD0=VCC)");
+			}
+			if (addr == apdsAddress) {
+				Serial.print("  ← APDS9960");
+			}
 			Serial.println();
 			found++;
 		}
@@ -645,9 +639,15 @@ void I2CScan() {
 	Serial.println("================\n");
 }
 
-// Encoder en cuadratura de la rueda izquierda. Compara la lectura anterior con
-// la nueva y suma o resta segun la transicion, de modo que el conteo lleva
-// signo y sobrevive a los rebotes.
+//******************************************************************************
+// Cuenta los pulsos del encoder en cuadratura de la rueda izquierda.
+//
+// Junta la lectura anterior de los dos canales con la nueva y, segun la
+// transicion, suma o resta un pulso: los cuatro codigos de cada lista son los
+// pasos validos hacia adelante y hacia atras. Asi el conteo lleva signo y los
+// rebotes (transiciones invalidas) no cuentan. Actualiza el contador del lazo
+// de control y el acumulado crudo que usa el EKF.
+//******************************************************************************
 void IRAM_ATTR LeftWheelPulses() {
 	int MSB = digitalRead(leftEncoderC2);
 	int LSB = digitalRead(leftEncoderC1);
@@ -663,7 +663,12 @@ void IRAM_ATTR LeftWheelPulses() {
 	pastLeftEncoder = encoder;
 }
 
-// Encoder en cuadratura de la rueda derecha, espejo del izquierdo.
+//******************************************************************************
+// Cuenta los pulsos del encoder en cuadratura de la rueda derecha.
+//
+// Espejo de LeftWheelPulses, con los canales en el orden que corresponde al
+// montaje de ese lado.
+//******************************************************************************
 void IRAM_ATTR RightWheelPulses() {
 	int MSB = digitalRead(rightEncoderC1);
 	int LSB = digitalRead(rightEncoderC2);
@@ -679,23 +684,35 @@ void IRAM_ATTR RightWheelPulses() {
 	pastRightEncoder = encoder;
 }
 
-// Flanco del infrarrojo izquierdo. Solo anota el instante: el filtro por
-// duracion minima corre en ReadSensors, fuera de la interrupcion.
+//******************************************************************************
+// Anota el instante en que el infrarrojo izquierdo ve un obstaculo.
+//
+// Solo registra el tiempo: el filtro por duracion minima corre en ReadSensors,
+// fuera de la interrupcion.
+//******************************************************************************
 void IRAM_ATTR DetectLeftObstacle() {
 	if (lateralSensorsEnabled && digitalRead(leftInfraredSensor) == LOW) {
 		leftObsStartTime = micros();
 	}
 }
 
-// Flanco del infrarrojo derecho, espejo del izquierdo.
+//******************************************************************************
+// Anota el instante en que el infrarrojo derecho ve un obstaculo.
+//
+// Espejo de DetectLeftObstacle.
+//******************************************************************************
 void IRAM_ATTR DetectRightObstacle() {
 	if (lateralSensorsEnabled && digitalRead(rightInfraredSensor) == LOW) {
 		rightObsStartTime = micros();
 	}
 }
 
-// Aviso de bateria baja. Anota el instante para que el filtro por duracion
-// descarte los bajones momentaneos que produce el arranque de los motores.
+//******************************************************************************
+// Anota el instante del aviso de bateria baja.
+//
+// ReadSensors solo lo da por bueno si dura minLowBatteryTime, para descartar los
+// bajones momentaneos del arranque de los motores.
+//******************************************************************************
 void LowBattery() {
 	if (digitalRead(batteryStatus) == LOW) {
 		lowBatteryTime = millis();
@@ -706,9 +723,14 @@ void LowBattery() {
 // FUNCIONES DE SETUP Y CONFIGURACIÓN
 // ============================================================================
 
-// Carga los pulsos por revolucion desde NVS, o guarda el valor por defecto la
-// primera vez. Cada robot tiene el suyo: se calibran contra ArUco y se midieron
-// diferencias de ~2% entre unidades.
+//******************************************************************************
+// Carga de la NVS la calibracion propia del robot.
+//
+// Trae los pulsos por revolucion (o guarda el valor por defecto la primera vez),
+// la escala del gyro, el umbral del IR central, el balance de blancos y el
+// umbral de color. Cada robot tiene los suyos, calibrados contra el ArUco.
+// Tambien informa por serie el id de chip.
+//******************************************************************************
 void InitializePPR() {
 	preferences.begin("attabot-config", false);
 
@@ -727,7 +749,7 @@ void InitializePPR() {
 	yawScale = preferences.getFloat("yaw_scale", 1.0f);
 	DebugSerialPrintf("Yaw scale: %.4f\n", yawScale);
 
-	centralIRThreshold = preferences.getInt("ir_cen_thr", 2);
+	centralIRThreshold = preferences.getInt("ir_cen_thr", centralIRThresholdDefault);
 	DebugSerialPrintf("Umbral IR central: %d\n", centralIRThreshold);
 
 	colorWbR = preferences.getUShort("cwb_r", 0);
@@ -746,7 +768,13 @@ void InitializePPR() {
 	                  (uint32_t)chipid);
 }
 
-// Persiste el vector del blanco del sensor de color. (0,0,0) lo desactiva.
+//******************************************************************************
+// Fija y guarda en NVS el balance de blancos del sensor de color.
+//
+// @param r Lectura del canal rojo sobre el patron neutro; 0 desactiva.
+// @param g Lectura del canal verde sobre el patron neutro; 0 desactiva.
+// @param b Lectura del canal azul sobre el patron neutro; 0 desactiva.
+//******************************************************************************
 void SaveColorWhiteBalance(uint16_t r, uint16_t g, uint16_t b) {
 	colorWbR = r;
 	colorWbG = g;
@@ -759,7 +787,14 @@ void SaveColorWhiteBalance(uint16_t r, uint16_t g, uint16_t b) {
 	DebugSerialPrintf("Balance de blancos guardado: %u/%u/%u\n", r, g, b);
 }
 
-// Persiste un PPR nuevo y recalcula lo que depende de el.
+//******************************************************************************
+// Guarda en NVS un valor de pulsos por revolucion.
+//
+// Solo lo persiste: quien lo llama tiene que actualizar pulsesPerRev y llamar a
+// UpdateMillimetersPerPulse para que rija en esta sesion.
+//
+// @param newPPR Pulsos por revolucion de rueda.
+//******************************************************************************
 void SavePPR(float newPPR) {
 	preferences.begin("attabot-config", false);
 	preferences.putFloat("ppr", newPPR);
@@ -767,14 +802,21 @@ void SavePPR(float newPPR) {
 	DebugSerialPrintf("PPR guardado permanentemente: %.2f\n", newPPR);
 }
 
-// Carga las constantes del PID desde NVS, o guarda las de fabrica la primera
-// vez.
+//******************************************************************************
+// Carga de la NVS las constantes del PID, si existen y son validas.
+//
+// Se descartan las guardadas con otra resolucion de PWM, porque las ganancias
+// dependen de la escala de la salida; en ese caso, o si no hay nada guardado,
+// quedan las de fabrica.
+//******************************************************************************
 void InitializePID() {
+	const int nvsMissingInt = -1;
+	const float nvsMissingFloat = -1.0f;
 	preferences.begin("attabot-config", false);
-	int   savedRes = preferences.getInt  ("pid_res", -1);
-	float kp       = preferences.getFloat("pid_kp",  -1.0f);
-	float ki       = preferences.getFloat("pid_ki",  -1.0f);
-	float kd       = preferences.getFloat("pid_kd",  -1.0f);
+	int   savedRes = preferences.getInt  ("pid_res", nvsMissingInt);
+	float kp       = preferences.getFloat("pid_kp",  nvsMissingFloat);
+	float ki       = preferences.getFloat("pid_ki",  nvsMissingFloat);
+	float kd       = preferences.getFloat("pid_kd",  nvsMissingFloat);
 	preferences.end();
 
 	if (kp > 0.0f && savedRes == pwm_resolution) {
@@ -795,7 +837,13 @@ void InitializePID() {
 	}
 }
 
-// Persiste constantes de PID nuevas.
+//******************************************************************************
+// Guarda en NVS las constantes del PID, junto con la resolucion de PWM vigente.
+//
+// @param kp Ganancia proporcional.
+// @param ki Ganancia integral.
+// @param kd Ganancia derivativa.
+//******************************************************************************
 void SavePID(float kp, float ki, float kd) {
 	preferences.begin("attabot-config", false);
 	preferences.putInt  ("pid_res", pwm_resolution);
@@ -807,8 +855,14 @@ void SavePID(float kp, float ki, float kd) {
 	                  pwm_resolution, kp, ki, kd);
 }
 
-// Persiste los sesgos de giroscopo y acelerometro que dejo la calibracion del
-// DMP, para no tener que repetirla en cada arranque.
+//******************************************************************************
+// Guarda en NVS los sesgos de giroscopo, acelerometro y magnetometro.
+//
+// Son los que deja la calibracion del DMP; SetupIMU los restaura en cada
+// arranque para no tener que repetirla.
+//
+// @param store Sesgos a guardar.
+//******************************************************************************
 void SaveIMUBias(biasStore* store) {
 	preferences.begin("attabot-config", false);
 	preferences.putInt("bias_gx", store->biasGyroX);
@@ -824,30 +878,42 @@ void SaveIMUBias(biasStore* store) {
 	DebugSerialPrintln("Bias IMU guardados en Preferences");
 }
 
-// Recalcula la constante de conversion pulso->mm. Hay que llamarla despues de
-// cambiar el PPR o la circunferencia de rueda.
+//******************************************************************************
+// Recalcula la conversion de pulsos de encoder a milimetros.
+//
+// Hay que llamarla despues de cambiar pulsesPerRev.
+//******************************************************************************
 void UpdateMillimetersPerPulse() {
 	millimetersPerPulse = wheelCircumference / pulsesPerRev;
 }
 
-// Arranque: pines, PWM de motores, interrupciones de encoder e infrarrojos,
-// carga de la configuracion persistida, LED, IMU, sensor frontal, WiFi y OTA.
+//******************************************************************************
+// Arranca el robot: configuracion guardada, motores, I2C, WiFi, LED, OTA, UDP,
+// encoders, infrarrojos, IMU y sensor frontal, en ese orden.
 //
-// El arranque se escalona con un retardo aleatorio: con varios robots
-// encendiendo a la vez, todos pedian IP en el mismo instante y el AP dejaba
-// afuera a alguno.
+// Detalles de orden que importan:
+//   - Arranca tras un retardo al azar sembrado con la MAC: con varios robots
+//     encendiendo a la vez, todos pedian IP en el mismo instante y el AP dejaba
+//     afuera a alguno.
+//   - El reloj del LEDC se fija en APB antes de tomar cualquier canal (despues
+//     la llamada falla). Los motores a 1 kHz y 14 bits necesitan esa fuente, y
+//     el reloj lo comparten los cuatro timers: heredarlo de otro periferico
+//     dejaba a los motores sin PWM. Para verificar la frecuencia real hay que
+//     darle al canal un duty minimo (pwmProbeDuty), porque ledcReadFreq devuelve
+//     0 con duty 0; ese pulso es demasiado corto para mover el motor.
+//   - El nombre de host va antes de WiFi.begin().
+//   - La IMU va antes que el APDS9960: al reves, la IMU falla sin avisar.
+//   - GPIO 35 (encoder izquierdo) es solo entrada y no tiene pull-up interno.
+//******************************************************************************
 void setup() {
 #ifdef DebugSerial
-	Serial.begin(115200);
-	delay(500);
+	Serial.begin(serialBaudRate);
+	delay(serialStartupDelayMs);
 	Serial.println("\n\n=== INICIO DE SETUP ===");
 #endif
 
-	// Delay aleatorio para evitar colisiones DHCP cuando múltiples ESP32 arrancan
-	// juntos Usa la MAC address como semilla para que cada robot tenga un delay
-	// único
 	randomSeed(ESP.getEfuseMac());
-	unsigned long startupDelay = random(100, 2000);
+	unsigned long startupDelay = random(startupDelayMinMs, startupDelayMaxMs);
 	DebugSerialPrintf("Esperando %lu ms antes de iniciar WiFi...\n",
 	                  startupDelay);
 	delay(startupDelay);
@@ -860,34 +926,23 @@ void setup() {
 	InitializePID();
 	DebugSerialPrintln("[1b] PID OK");
 
-	// Reloj del LEDC clavado en APB (80MHz), antes de cualquier canal (con
-	// canales ya tomados la llamada falla a propósito). Por defecto el driver va
-	// en LEDC_AUTO_CLK y lo elige el PRIMER periférico que se attachea; los
-	// motores a 1kHz/14-bit necesitan 16.384MHz de fuente, que solo sale de APB,
-	// y los 4 timers low-speed comparten un único mux de reloj. Cuando el servo
-	// frontal (50Hz/10-bit) se lo llevaba al reloj lento, los ledcAttach() de
-	// los motores fallaban y el robot no giraba ni avanzaba (2026-07-29). El
-	// servo ya no está, pero esto deja el reloj explícito en vez de heredado.
 	DebugSerialPrintln("[2] Fijando reloj del LEDC en APB...");
-	if (!ledcSetClockSource(LEDC_USE_APB_CLK))
-	DebugSerialPrintln("[2] AVISO: no se pudo fijar el reloj del LEDC en APB");
+	if (!ledcSetClockSource(LEDC_USE_APB_CLK)) {
+		DebugSerialPrintln("[2] AVISO: no se pudo fijar el reloj del LEDC en APB");
+	}
 
 	DebugSerialPrintln("[3] Inicializando motores PWM...");
 	bool pwmOk = ledcAttach(leftMotorForward,  pwm_freq, pwm_resolution)
 	           & ledcAttach(leftMotorBackward,  pwm_freq, pwm_resolution)
 	           & ledcAttach(rightMotorForward,  pwm_freq, pwm_resolution)
 	           & ledcAttach(rightMotorBackward, pwm_freq, pwm_resolution);
-	if (!pwmOk) DebugSerialPrintf("[3] ERROR: ledcAttach falló — freq=%d res=%d "
-	                              "incompatibles, o algo más se quedó con el "
-	                              "reloj del LEDC (ver nota en [2])\n",
-	                               pwm_freq, pwm_resolution);
-	// Frecuencia REAL del timer, no la pedida: si el LEDC tuvo que ajustar (o si
-	// otro periférico le movió el reloj), acá se ve. Debe leer 1000Hz.
-	// ledcReadFreq() mide el CANAL y devuelve 0 si el duty es 0 (core 3.3.11,
-	// esp32-hal-ledc.c:411), y en el arranque las ruedas están quietas: hay que
-	// darle un duty mínimo para que la lectura sea legible. 1/16384 son 61ns de
-	// pulso, muy por debajo del 20% que el puente H necesita para mover el motor.
-	ledcWrite(leftMotorForward, 1);
+	if (!pwmOk) {
+		DebugSerialPrintf("[3] ERROR: ledcAttach falló — freq=%d res=%d "
+		                  "incompatibles, o algo más se quedó con el "
+		                  "reloj del LEDC (ver nota en [2])\n",
+		                  pwm_freq, pwm_resolution);
+	}
+	ledcWrite(leftMotorForward, pwmProbeDuty);
 	uint32_t realPwmFreq = ledcReadFreq(leftMotorForward);
 	ledcWrite(leftMotorForward, 0);
 	DebugSerialPrintf("[3] Motores PWM: %dHz %d-bit (max=%d) %s — real=%uHz\n",
@@ -896,11 +951,10 @@ void setup() {
 
 	DebugSerialPrintln("[4] Inicializando I2C...");
 	Wire.begin();
-	Wire.setClock(400000);
+	Wire.setClock(i2cClockHz);
 	I2CScan();
 	DebugSerialPrintln("[4] I2C OK");
 
-	// IMPORTANTE: setHostname DEBE estar ANTES de WiFi.begin()
 	DebugSerialPrintln("[5] Inicializando WiFi...");
 	WiFi.mode(WIFI_STA);
 	String hostname = "AttaBot-" + String((uint32_t)ESP.getEfuseMac(), HEX);
@@ -913,7 +967,7 @@ void setup() {
 	DebugSerialPrintln("[6] Inicializando LEDs...");
 	FastLED.addLeds<WS2812, ledPin, GRB>(leds, NUM_LEDS);
 	FastLED.setBrightness(maxBrightness);
-	FastLED.setMaxRefreshRate(120);
+	FastLED.setMaxRefreshRate(ledMaxRefreshHz);
 	ledCtrl.setOff();
 	DebugSerialPrintln("[6] LEDs OK");
 
@@ -927,9 +981,7 @@ void setup() {
 
 	DebugSerialPrintln("[8] Configurando encoders...");
 	pinMode(leftEncoderC1, INPUT_PULLUP);
-	// GPIO 35 es input-only y no admite pull-up interno.
 	pinMode(leftEncoderC2, INPUT);
-	                               // (compatible con ESP32 Core 3.x)
 	pinMode(rightEncoderC1, INPUT_PULLUP);
 	pinMode(rightEncoderC2, INPUT_PULLUP);
 
@@ -960,8 +1012,6 @@ void setup() {
 	                DetectRightObstacle, FALLING);
 	DebugSerialPrintln("[9] Sensores OK");
 
-	// IMPORTANTE: La IMU debe inicializarse ANTES que el APDS9960.
-	// Invertir este orden rompe silenciosamente la init del ICM-20948 en el bus I2C.
 	DebugSerialPrintln("[10] Inicializando IMU ICM-20948...");
 	SetupIMU();
 	if (imuAvailable) {
@@ -972,7 +1022,7 @@ void setup() {
 
 	DebugSerialPrintln("[11] Inicializando sensor frontal APDS9960...");
 	SetupFrontSensor();
-	delay(200);
+	delay(frontSensorSettleMs);
 
 	DebugSerialPrintln("\n=== SETUP COMPLETO ===\n");
 }
