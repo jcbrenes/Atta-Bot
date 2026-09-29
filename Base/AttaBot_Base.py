@@ -1,29 +1,50 @@
+"""Base del enjambre AttaBot: cámara cenital, ArUco, protocolo UDP y logging.
+
+Localiza a los robots con los marcadores ArUco que ve la cámara del techo, les
+manda su pose y las órdenes del operador por UDP (puerto 6060), orquesta las
+conductas de enjambre que necesitan una vista global y registra todo: video,
+posiciones y consola. Con --sim reemplaza la cámara por el feed del supervisor
+de Webots. La GUI (AttaBot_GUI.py) y el agente (agente.py) la usan como
+biblioteca.
+"""
 import os
-os.environ['QT_QPA_PLATFORM'] = 'xcb'  # forzar xcb — cv2 no tiene plugin wayland
+os.environ['QT_QPA_PLATFORM'] = 'xcb'
 import cv2, json, math, re, sys, time, socket, threading, csv, queue, platform
 import numpy as np
 import readline
 from datetime import datetime
 
-# GUI opcional — se usa cuando se llama vía AttaBot_GUI.launch()
+# GUI opcional: se usa cuando la Base arranca desde AttaBot_GUI.launch(). La
+# variable de entorno de arriba fuerza xcb porque cv2 no trae plugin de Wayland.
 _gui_instance = None
+
+# Un desplazamiento menor que esto (en mm o en grados) no cuenta como movimiento.
+MIN_DISPLACEMENT = 4
+# El feed de la simulación se da por muerto (Webots pausado o cerrado) si no
+# llega un paquete en este tiempo.
+SIM_FEED_TIMEOUT_S = 1.0
+# Dibujo del cuadro sintético de la simulación: pausa mínima entre cuadros,
+# gris del fondo, radio del cuerpo del robot y largo de la línea de rumbo como
+# múltiplo del radio.
+SIM_FRAME_PACE_S = 0.02
+SIM_BACKGROUND_GRAY = 235
+ROBOT_RADIUS_MM = 75
+HEADING_LINE_FACTOR = 1.6
+# Diferencia entre los fps declarados del video y los reales a partir de la
+# cual se avisa que el reproductor va a ir a otra velocidad.
+VIDEO_FPS_TOLERANCE = 0.05
 
 
 def runOnThread(func):
-    """
-    Ejecuta una función en un hilo separado, permitiendo que el código principal
-    continúe sin bloquearse.
+    """Decorador que corre la función en un hilo daemon.
 
-    La función decorada se ejecutará en un hilo en segundo plano,
-    usando el modo daemon para que el hilo termine automáticamente al finalizar
-    el programa principal.
+    El hilo termina solo al salir el programa principal.
 
     Parámetros:
-    func (callable): La función que se desea ejecutar en un hilo.
+    - func (callable): la función a correr en segundo plano.
 
     Retorna:
-    function: Un decorador que inicia un hilo para ejecutar la función `func`
-    con los argumentos proporcionados y devuelve el hilo en ejecución.
+    - callable: la función decorada; al llamarla arranca el hilo y lo devuelve.
     """
     def wrapper(*args, **kwargs):
         def executeFunc():
@@ -59,49 +80,39 @@ _NO_LOG_CMD = frozenset(('POSE', 'POSITION_RESPONSE', 'LEADER_POSITION',
 # =============================================================================
 # VOCABULARIO DE COMANDOS
 # =============================================================================
-# Fuente ÚNICA para el despachador, el autocompletado y la ayuda. Antes cada
-# cara tenía su propia lista y se desincronizaban: la GUI entendía BROADCAST,
-# CONGREGATION, GOTO y STATUS pero no FORMATION, CALIBRATE ni OCCLUDE durante
-# meses. Agregar un comando acá lo hace aparecer en los tres lugares a la vez.
+# Fuente ÚNICA para el despachador, el autocompletado y la ayuda: agregar un
+# comando acá lo hace aparecer en los tres lugares a la vez.
 #
 # Gramática:  DESTINO.VERBO|arg|arg
 #   BASE.<verbo>       la Base ejecuta algo (orquesta, consulta, calibra)
 #   <id>.<verbo>       se envía tal cual por UDP a ese robot
 #   BROADCAST.<verbo>  se envía tal cual a todos
 #
-# La separación por DESTINO no es cosmética: CONGREGATION, FORMATION, GOTO y GT
-# existen TAMBIÉN como comandos del firmware, así que '1.CONGREGATION' sería
-# ambiguo (¿lo orquesta la base o se lo mando crudo al robot?). Con BASE. no hay
-# colisión posible.
+# La separación por destino evita la ambigüedad: CONGREGATION y FORMATION
+# existen también como comandos del firmware, y con BASE. queda claro quién los
+# ejecuta.
 
-# Comandos que viajan al robot. Se excluyen a propósito los de telemetría y los
-# que van en sentido robot→base (POSE, CHECK_OBSTACLE, MESSAGE_BASE...): no son
-# cosas que un operador escriba.
+# Comandos que viajan al robot. No están los de telemetría ni los que van del
+# robot a la Base (POSE, CHECK_OBSTACLE, MESSAGE_BASE...): no los escribe un
+# operador.
 #
-# El string es la AYUDA para el humano, no una gramática: '0|1' y 'L|C|R' son
-# enumeraciones, no varios argumentos. Las firmas exactas — las que salen de
-# leer los Handle*() del firmware — están en comandos_schema.py, y
-# `python Base/comandos_schema.py` avisa si esta tabla y aquélla se separan.
-# Vale la pena correrlo al tocar un handler: cuatro entradas de acá estuvieron
-# equivocadas y el firmware descarta EN SILENCIO lo que no entiende, así que
-# seguir la ayuda daba un robot quieto y ningún mensaje de error.
+# El texto es la AYUDA para el humano, no una gramática: '0|1' y 'L|C|R' son
+# enumeraciones, no varios argumentos. Las firmas exactas, verificadas contra
+# los Handle*() del firmware, están en comandos_schema.py, y
+# `python Base/comandos_schema.py` avisa si las dos tablas se separan. Hay que
+# correrlo al tocar un handler: el firmware descarta EN SILENCIO lo que no
+# entiende, así que una ayuda equivocada deja al robot quieto sin ningún error.
 _ROBOT_CMDS = {
     'MOVE':             'mm',
     'TURN':             'grados',
-    # Un solo nombre para navegar a un punto. GOTO, POSITIONGT y BUG2 caían en
-    # el MISMO handler del firmware — no eran variantes, eran cuatro nombres
-    # para el mismo código, y había que leer el firmware para saberlo.
     'GT':               'x|y[|segmento_mm]',
     'RANDOMW':          '[segmento_mm]',
     'MEET':             'x|y[|radio]',
-    # Decía 'slot|x|y', que sonaba plausible y no era: el firmware lee líder,
-    # índice y total. Quien mandaba coordenadas ponía el índice en la X.
     'CONGREGATION':     'liderID|indiceSeguidor[|total]',
     'FORMATION':        'figura|liderID|idx|n|eje',
     'DISPERSE':         '[separacion_mm]',
     'CANCEL_CONGREGATION': '',
     'ABORT_NAV':        '',
-    # Figuraba sin argumentos; el firmware exige el color a buscar.
     'SEARCH_OBJECT':    'rojo|verde|azul',
     'COLOR_READ':       '[ganancia|integracion_ms]',
     'COLOR_WB':         '[R|G|B]  o  RESET',
@@ -113,12 +124,9 @@ _ROBOT_CMDS = {
     'GETPPR':           '',
     'SETPPR':           'valor|TEMP|SAVE',
     'PID':              'kp|ki|kd[|SAVE]',
-    # Decía 'q|r'. Son TRES y en este orden: HandleKalmanPID lee R, H y Q.
     'KFPID':            'R|H|Q',
     'NAV_CONFIG':       'clave|valor[|SAVE]',
     'SENSOR_MASK':      'L|C|R|0o1',
-    # Decía 'valor' a secas y el firmware exige la 'C' delante, así que
-    # 'SENSOR_THRESHOLD|25' no hacía nada ni avisaba.
     'SENSOR_THRESHOLD': 'C|valor[|SAVE]',
     'SELFTEST':         '[pwm]',
     'EKF_NAV':          '0|1',
@@ -129,19 +137,15 @@ _ROBOT_CMDS = {
 }
 
 # Comandos que ejecuta la Base. El id del robot es un ARGUMENTO, no el destino.
+# AI propone un comando a partir de una frase en lenguaje natural (agente.py) y
+# no se envía hasta BASE.AI_OK: el modelo acierta mucho pero no siempre, y sus
+# errores suelen ser comandos válidos que hacen otra cosa.
 _BASE_CMDS = {
     'STATUS':       '',
     'CALIBRATE':    'robotID',
     'CONGREGATION': 'liderID[|espaciado_mm]',
     'FORMATION':    'linea|cuna|circulo|liderID[|espaciado_mm]',
-    # GOTO salió el 2026-08-05: 'BASE.GOTO|1|1200|850' era exactamente
-    # '1.GT|1200|850' más un print, y con el campo de comandos aceptando destino
-    # explícito ya no aportaba nada.
     'OCCLUDE':      'segundos   (solo --sim)',
-    # Orden en lenguaje natural → comando propuesto por el modelo local
-    # (Base/agente.py). No se envía hasta BASE.AI_OK: el modelo acierta mucho
-    # pero no siempre, y sus errores suelen ser comandos válidos que hacen otra
-    # cosa.
     'AI':           'frase en lenguaje natural',
     'AI_OK':        '',
     'HELP':         '[verbo]',
@@ -152,12 +156,10 @@ _BASE_CMDS = {
 _LEGACY_VERBS = frozenset(('STATUS', 'CALIBRATE', 'CONGREGATION', 'FORMATION',
                            'OCCLUDE'))
 
-# Agrupación de _ROBOT_CMDS para las pestañas de la GUI. Es metadata de
-# PRESENTACIÓN, no otra lista de comandos: la GUI recorre _ROBOT_CMDS y consulta
-# acá a qué pestaña va cada uno. Lo que no figure cae en 'Otros', así que un
-# comando nuevo nunca desaparece de la interfaz — a lo sumo queda mal agrupado,
-# que se ve a simple vista. Ese es justo el fallo que se quiere evitar: la GUI
-# llegó a mostrar 16 de 29 comandos porque tenía su propia lista escrita a mano.
+# Agrupación de _ROBOT_CMDS en las pestañas de la GUI. Es metadata de
+# presentación, no otra lista de comandos: la GUI recorre _ROBOT_CMDS y consulta
+# acá la pestaña de cada uno, y lo que no figure cae en 'Otros'. Así un comando
+# nuevo nunca desaparece de la interfaz; a lo sumo queda mal agrupado.
 _CMD_GROUP = {
     'Movimiento':  ('MOVE', 'TURN', 'WAIT', 'RESET'),
     'Navegación':  ('GT', 'RANDOMW', 'ABORT_NAV'),
@@ -174,43 +176,35 @@ _CMD_GROUP = {
 
 def videoWriter(frameResolution, numRobots, pathVideo, processInterval, frameQueue,
                 captureFps=None):
-    """
-    Graba un video en el disco con los cuadros que llegan a través de una cola.
+    """Graba en disco el video de la corrida con los cuadros que llegan por una cola.
 
-    Lee pares de fotogramas de `frameQueue`, los une en uno solo y los guarda en un
-    archivo AVI cuyo nombre incluye la cantidad de robots y la fecha y hora actuales.
+    Cada elemento de la cola es un par [cuadro de la cámara, cuadro de
+    resultados]; se apilan uno sobre otro y se guardan en un AVI cuyo nombre
+    lleva la cantidad de robots y la fecha y hora. None en la cola termina.
 
-    Corre en un HILO, no en un proceso. La codificación XVID libera el GIL (medido:
-    el trabajo Python del hilo principal no se degrada con el grabador a full, 0.98x),
-    así que un hilo hace el mismo trabajo sin pagar el pickling de dos frames BGR por
-    cuadro — 5.5 MB en lab y 16 MB en sim, que eran 4.4 y 10.9 ms de la ventana de
-    procesamiento. A cambio, quien encola debe pasar frames que no vaya a mutar
-    después (ver addFrame).
+    Corre en un hilo y no en un proceso: la codificación XVID libera el GIL, así
+    que un hilo rinde igual y se ahorra copiar dos cuadros por cola en cada
+    vuelta. A cambio, quien encola no puede modificar los cuadros después (ver
+    addFrame). El video se declara al ritmo de la cámara, que es el ritmo real
+    de procesamiento; como los cuadros que la cámara pierde tampoco quedan en el
+    video, al final se informa el ritmo medido y se avisa si el reproductor va a
+    ir más rápido o más lento que la corrida. Para ubicar un instante vale el
+    reloj impreso en el cuadro, no el del reproductor.
 
     Parámetros:
-    frameResolution (tuple): Resolución original de los fotogramas de entrada (alto, ancho).
-    numRobots (int): Número de robots, usado para el nombre del archivo de video.
-    pathVideo (str): Directorio donde se guardará el video generado.
-    processInterval (float): Intervalo de procesamiento en segundos para calcular los FPS.
-    frameQueue (queue.Queue): Cola de fotogramas `[frame, resultsFrame]`; None termina.
-
-    Retorna:
-    None
+    - frameResolution (tuple): resolución de cada cuadro de entrada (alto, ancho).
+    - numRobots (int): cantidad de robots, para el nombre del archivo.
+    - pathVideo (str): carpeta donde se guarda el video.
+    - processInterval (float): intervalo de procesamiento en segundos; da los
+      fps si no se conoce el ritmo de la cámara.
+    - frameQueue (queue.Queue): cola de pares [cuadro, resultados].
+    - captureFps (float): ritmo real de la cámara, si se conoce.
     """
     currentTime = datetime.now().strftime(r'%d-%m_%H-%M')
     videoName = f'Video_{currentTime}_Robots_{numRobots}.avi'
     pathVideo = os.path.join(pathVideo, videoName)
     resolution = (frameResolution[1], frameResolution[0] * 2)
 
-    # El ritmo real del video es el de la CÁMARA: con la compuerta de
-    # frame_processing_interval por debajo del período de captura, se procesa y
-    # se graba exactamente un cuadro por cada cuadro que entrega la cámara.
-    #
-    # La fórmula vieja era '1/processInterval - 1', un número que no salía de
-    # ningún lado: con el intervalo en 0.045 declaraba 21.2 fps contra 19.6
-    # reales — 8% de error, o 45 segundos de desfase a los 9 minutos de corrida.
-    # De ahí venía la regla de "ubicar los instantes por número de cuadro y no
-    # por el reloj del reproductor".
     fps = float(captureFps) if captureFps else 1.0 / processInterval
     fourcc = cv2.VideoWriter_fourcc(*'XVID')
     video = cv2.VideoWriter(pathVideo, fourcc, fps, resolution)
@@ -225,7 +219,6 @@ def videoWriter(frameResolution, numRobots, pathVideo, processInterval, frameQue
 
         frame, resultsFrame = frames
 
-        # Solo grabación — el display lo maneja la GUI o el proceso principal
         results = cv2.vconcat([frame, resultsFrame])
         video.write(results)
         if primero is None:
@@ -234,71 +227,61 @@ def videoWriter(frameResolution, numRobots, pathVideo, processInterval, frameQue
 
     video.release()
 
-    # Ningún fps constante puede ser exacto: un cuadro que la cámara pierde
-    # tampoco queda en el video, así que el archivo dura menos que la corrida.
-    # Por eso se reporta el ritmo medido — es el factor con el que corregir si
-    # hace falta cruzar el reloj del reproductor con el de los logs. El sello de
-    # tiempo impreso sobre cada cuadro sigue siendo la referencia exacta.
     if escritos >= 2 and primero is not None:
         transcurrido = time.time() - primero
         real = escritos / transcurrido if transcurrido > 0 else fps
         print(f'✓ Video: {escritos} cuadros, {real:.2f} fps reales '
               f'(declarado {fps:.2f})')
-        if abs(real - fps) > 0.05 * fps:
+        if abs(real - fps) > VIDEO_FPS_TOLERANCE * fps:
             print(f'  ⚠ se va a reproducir {100 * (fps / real - 1):+.0f}% de '
                   f'velocidad — para ubicar un instante usá el reloj impreso '
                   f'en el cuadro, no el del reproductor')
 
 
-# =============================================================================
-# CLASE COLOR ELIMINADA
-# El sistema de detección por círculos de color HSV fue reemplazado por
-# detección de ArUco markers. La identificación del robot se realiza
-# directamente por el ID del marker, eliminando la necesidad de segmentación
-# por color y el cálculo de centroides.
-# =============================================================================
-
-
 class Robot(object):
-    """
-    Clase que representa un robot en un sistema de enjambre.
+    """Un robot del enjambre, tal como lo ve la Base.
 
-    La detección de pose se realiza mediante ArUco markers.
-    El ID del marker ArUco corresponde directamente al ID del robot.
+    Se identifica por el ID de su marcador ArUco, que es su ID de robot.
 
     Atributos:
-        id (str): Identificador único del robot (igual al ID del marker ArUco).
-        name (str): Nombre del robot.
-        IP (str): Dirección IP del robot para la comunicación.
-        previousPose (tuple): Última posición conocida del robot en formato (x, y, angle).
+    - id (str): ID del robot y de su marcador.
+    - name (str): nombre, de configSystem.json.
+    - IP (str): dirección IP del robot.
+    - previousPose (tuple): última pose conocida (x, y, ángulo).
+    - angleOffset (float): corrección del rumbo propia de su marcador, en grados.
+    - wheelDistance (float): media distancia entre ruedas que se le manda al
+      registrarlo, o None para dejar la del firmware.
+    - ekfPose (tuple): última pose del EKF del firmware (EKF_POSE) o None si
+      nunca llegó; ekfStamp es su hora de llegada. Es telemetría pasiva para
+      medir la deriva del EKF contra el ArUco.
+    - status (dict): último GET_STATUS, campo por campo, para el panel de la GUI;
+      statusStamp es su hora de llegada.
     """
 
     def __init__(self, id, configRobot):
+        """Crea el robot y toma su nombre y su pose inicial.
+
+        Parámetros:
+        - id (str): ID del robot.
+        - configRobot (dict): sección 'robots' de configSystem.json.
+        """
         self.id = id
         self.name = ''
         self.IP = ''
         self.previousPose = (-1, -1, -1)
-        # Última pose del EKF del firmware (EKF_POSE, 2Hz) y su timestamp. Es
-        # telemetría pasiva: el EKF no controla nada mientras EKF_NAV esté
-        # apagado. Se registra junto a la pose de ArUco para poder medir su
-        # deriva antes de decidir si se le confía la navegación.
-        self.ekfPose = None               # (x, y, angle) o None si nunca llegó
-        self.ekfStamp = 0.0               # time.time() de la última recepción
-        # Último GET_STATUS parseado a {clave: valor}, para el panel de la GUI.
+        self.ekfPose = None
+        self.ekfStamp = 0.0
         self.status = {}
         self.statusStamp = 0.0
         self.initRobot(configRobot)
 
 
     def getPose(self):
-        """
-        Obtiene la pose actual del robot desde el diccionario de detecciones ArUco.
+        """Devuelve la pose actual del robot según la última detección ArUco.
 
-        El ID del marker ArUco coincide con el ID del robot, por lo que la
-        identificación es directa sin necesidad de comparar colores ni distancias.
-
-        Returns:
-            tuple: (x_mm, y_mm, angle_deg) si el robot es visible, (-1, -1, -1) si no.
+        Retorna:
+        - tuple: (x_mm, y_mm, ángulo_grados) si el robot está a la vista, o
+          (-1, -1, -1) si no.
         """
         if self.id in base.currentArucoDetections:
             return base.currentArucoDetections[self.id]
@@ -306,11 +289,11 @@ class Robot(object):
 
 
     def initRobot(self, configRobot):
-        """
-        Inicializa el robot configurando su nombre y establece su pose inicial.
+        """Toma de la configuración el nombre, la corrección de rumbo y la
+        distancia entre ruedas, y la pose inicial.
 
-        Args:
-            configRobot (dict): Diccionario de configuración de los robots.
+        Parámetros:
+        - configRobot (dict): sección 'robots' de configSystem.json.
         """
         self.name = configRobot[self.id]['name']
         self.angleOffset = float(configRobot[self.id].get('angle_offset', 0.0))
@@ -320,24 +303,14 @@ class Robot(object):
 
 
     def getDisplacement(self):
-        """
-        Calcula el desplazamiento lineal y angular del robot en función de su
-        pose actual y anterior.
+        """Calcula cuánto se movió el robot desde la última pose registrada.
 
-        Este método obtiene la pose actual del robot y si es válida, calcula
-        la diferencia entre la pose actual y la anterior. Devuelve el desplazamiento
-        lineal y angular si estas diferencias superan un umbral definido.
+        Solo cuenta si el avance o el giro llegan a MIN_DISPLACEMENT; en ese
+        caso la pose actual pasa a ser la registrada.
 
-        Returns:
-            tuple or None: Un tuple que contiene el desplazamiento lineal y
-                            angular en milímetros y grados respectivamente,
-                            o None si la pose actual no es válida o si los
-                            desplazamientos son menores al umbral.
-
-        Note:
-            Se considera que un desplazamiento es significativo si la diferencia
-            angular es mayor o igual a 4 grados o si la diferencia lineal es
-            mayor o igual a 4 milímetros.
+        Retorna:
+        - tuple: (desplazamiento_mm, giro_grados), o None si el robot no está a
+          la vista o se movió menos que eso.
         """
         currentPose = self.getPose()
         if currentPose == (-1, -1, -1):
@@ -349,7 +322,7 @@ class Robot(object):
         linearDisp = self.linearDisplacement(x1, y1, a1, x2, y2)
         angularDisp = self.angularDisplacement(a1, a2)
 
-        if abs(angularDisp) >= 4 or abs(linearDisp) >= 4:
+        if abs(angularDisp) >= MIN_DISPLACEMENT or abs(linearDisp) >= MIN_DISPLACEMENT:
             self.previousPose = currentPose
             return linearDisp, angularDisp
 
@@ -357,17 +330,14 @@ class Robot(object):
 
 
     def angularDisplacement(self, a1, a2):
-        """
-        Calcula el desplazamiento angular entre dos ángulos.
+        """Calcula el giro entre dos ángulos, en el rango [-180, 180].
 
-        Asegura que el resultado se mantenga en el rango de -180 a 180 grados.
+        Parámetros:
+        - a1 (float): ángulo inicial, en grados.
+        - a2 (float): ángulo final, en grados.
 
-        Args:
-            a1 (float): El ángulo inicial en grados.
-            a2 (float): El ángulo final en grados.
-
-        Returns:
-            float: El desplazamiento angular en grados, re1dondeado a un decimal.
+        Retorna:
+        - float: el giro en grados, redondeado a un decimal.
         """
         angularDisplacement = a2 - a1
         if angularDisplacement > 180:
@@ -379,20 +349,18 @@ class Robot(object):
 
 
     def linearDisplacement(self, x1, y1, a1, x2, y2):
-        """
-        Calcula el desplazamiento lineal entre dos posiciones dadas,
-        teniendo en cuenta la dirección del ángulo de la primera posición.
+        """Calcula el avance entre dos posiciones, con signo según el rumbo inicial.
 
-        Args:
-            x1 (float): Coordenada x de la primera posición.
-            y1 (float): Coordenada y de la primera posición.
-            a1 (float): Ángulo en grados de la primera posición.
-            x2 (float): Coordenada x de la segunda posición.
-            y2 (float): Coordenada y de la segunda posición.
+        Parámetros:
+        - x1 (float): x de la primera posición.
+        - y1 (float): y de la primera posición.
+        - a1 (float): rumbo en la primera posición, en grados.
+        - x2 (float): x de la segunda posición.
+        - y2 (float): y de la segunda posición.
 
-        Returns:
-            float: El desplazamiento lineal entre las dos posiciones, redondeado a
-                un decimal. Positivo = misma dirección que el ángulo.
+        Retorna:
+        - float: la distancia entre las dos posiciones, redondeada a un decimal;
+          positiva si el robot avanzó hacia donde apuntaba y negativa si retrocedió.
         """
         a1Rad = math.radians(a1)
         dx = x2 - x1
@@ -405,23 +373,21 @@ class Robot(object):
 
 
     def setupIP(self, ip):
-        """
-        Configura la dirección IP del robot y envía una instrucción de configuración.
+        """Registra la IP del robot y le manda su configuración.
 
-        Args:
-            ip (str): La dirección IP que se asignará al robot.
+        Le manda su ID, la distancia entre ruedas si está configurada y la
+        arena del escenario en curso. La arena es la FÍSICA (Base.arenaMm) y no
+        el recorte de la cámara: sin ella el firmware usa su valor por defecto
+        para ubicar los slots, elegir el lado del escape y validar los destinos
+        de GT, y con el recorte de la cámara rechazaría destinos alcanzables.
+
+        Parámetros:
+        - ip (str): dirección IP del robot.
         """
         self.IP = ip
         instructions = [f'CONFIG|{self.id}']
         if self.wheelDistance is not None:
             instructions.append(f'NAV_CONFIG|WHEEL_DIST|{self.wheelDistance}')
-        # Arena del escenario en curso. Sin esto el firmware usa su default
-        # hardcodeado (2400x1750) para decidir el slot seguro del anillo, el lado
-        # del escape de deadlock y si un destino de GT es válido, así que en otro
-        # montaje esos límites son mentira.
-        # Va la arena FÍSICA, no el recorte de la cámara: antes se mandaba el FOV
-        # y el firmware rechazaba destinos alcanzables que la cámara no alcanza a
-        # ver (2200|850 con FOV de 2170mm). Ver Base.arenaMm().
         arenaW, arenaH = base.arenaMm()
         instructions.append(f'NAV_CONFIG|ARENA|{arenaW:.0f}|{arenaH:.0f}')
         base.sendInstruction(ip, instructions, False)
@@ -429,21 +395,25 @@ class Robot(object):
 
 
 class SimVision(object):
-    """
-    Fuente de visión para el modo simulación (--sim).
+    """Fuente de visión del modo simulación (--sim), en lugar de la cámara.
 
-    Reemplaza a la cámara física: recibe por UDP los paquetes 'CAM|id,x,y,ang;...'
-    que emite base_camera.py (el supervisor de Webots en modo solo-cámara) y
-    sintetiza un frame BGR equivalente para el resto del pipeline (video, mapa
-    de cobertura, debug). Las detecciones ya vienen en el marco de cámara del
-    lab (mm, y hacia abajo, ángulo CW) y CON el jitter ArUco aplicado por el
-    supervisor según robot_profiles.json — aquí no se agrega ruido.
-
-    La oclusión de cámara se simula con paquetes 'CAM|' vacíos (equivale a
-    tapar el lente: llegan frames pero sin markers detectados).
+    Recibe por UDP los paquetes 'CAM|id,x,y,ang;...' que emite base_camera.py
+    (el supervisor de Webots en modo solo cámara) y dibuja un cuadro equivalente
+    para el resto del pipeline (video, mapa de cobertura, depuración). Las
+    detecciones ya llegan en el marco de la cámara del lab (mm, y hacia abajo,
+    ángulo horario) y con el temblor del ArUco que agrega el supervisor, así
+    que acá no se suma ruido. Un paquete 'CAM|' vacío simula tapar la lente:
+    llegan cuadros sin marcadores.
     """
 
     def __init__(self, base, visionPort, controlAddr):
+        """Abre el puerto de visión y empieza a escuchar el feed.
+
+        Parámetros:
+        - base (Base): la Base que usa esta fuente.
+        - visionPort (int): puerto local donde llega el feed CAM.
+        - controlAddr (tuple): (host, puerto) del supervisor, para sendControl.
+        """
         self.base = base
         self.controlAddr = controlAddr
         self.detections = {}
@@ -477,33 +447,48 @@ class SimVision(object):
             self.lastPacketTime = time.time()
 
     def snapshot(self):
-        """Detecciones vigentes. Feed muerto >1s (Webots pausado/cerrado) = vacío."""
-        if time.time() - self.lastPacketTime > 1.0:
+        """Devuelve las detecciones vigentes.
+
+        Retorna:
+        - dict: {id: (x, y, ángulo)}; vacío si no llegó feed en SIM_FEED_TIMEOUT_S.
+        """
+        if time.time() - self.lastPacketTime > SIM_FEED_TIMEOUT_S:
             return {}
         return dict(self.detections)
 
     def read(self):
-        """Equivalente de camera.read(): sintetiza el frame de la escena."""
-        time.sleep(0.02)   # pace mínimo; el gate de processInterval hace el resto
+        """Equivalente de camera.read(): dibuja el cuadro de la escena.
+
+        Espera SIM_FRAME_PACE_S para no girar en vacío; el resto del ritmo lo
+        pone el intervalo de procesamiento de la Base.
+
+        Retorna:
+        - tuple: (True, cuadro BGR).
+        """
+        time.sleep(SIM_FRAME_PACE_S)
         h, w = self.base.cameraResolution
-        frame = np.full((h, w, 3), 235, dtype=np.uint8)
+        frame = np.full((h, w, 3), SIM_BACKGROUND_GRAY, dtype=np.uint8)
         mm = self.base.mmPixel
         for rid, (x, y, ang) in self.snapshot().items():
             px, py = int(x / mm), int(y / mm)
             if not (0 <= px < w and 0 <= py < h):
                 continue
             color = _ROBOT_COLORS_BGR[int(rid) % len(_ROBOT_COLORS_BGR)]
-            r = max(4, int(75 / mm))   # radio del cuerpo del AttaBot
+            r = max(4, int(ROBOT_RADIUS_MM / mm))
             cv2.circle(frame, (px, py), r, color, 2)
-            hx = px + int(r * 1.6 * math.cos(math.radians(ang)))
-            hy = py + int(r * 1.6 * math.sin(math.radians(ang)))
+            hx = px + int(r * HEADING_LINE_FACTOR * math.cos(math.radians(ang)))
+            hy = py + int(r * HEADING_LINE_FACTOR * math.sin(math.radians(ang)))
             cv2.line(frame, (px, py), (hx, hy), color, 2)
             cv2.putText(frame, rid, (px - 5, py + 5),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
         return True, frame
 
     def sendControl(self, message):
-        """Comando al supervisor de Webots (OCCLUDE.n, COLOR_QUERY.rid)."""
+        """Manda un comando al supervisor de Webots (OCCLUDE.n, COLOR_QUERY.rid).
+
+        Parámetros:
+        - message (str): el comando.
+        """
         self.sock.sendto(message.encode(), self.controlAddr)
 
 
