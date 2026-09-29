@@ -33,6 +33,32 @@ HEADING_LINE_FACTOR = 1.6
 # Diferencia entre los fps declarados del video y los reales a partir de la
 # cual se avisa que el reproductor va a ir a otra velocidad.
 VIDEO_FPS_TOLERANCE = 0.05
+# Mediana de pose por marcador: cuántas lecturas y en qué ventana (_medianGate).
+MEDIAN_READINGS = 3
+MEDIAN_WINDOW_S = 0.5
+# Promedio exponencial del lado aparente de los marcadores (suman 1): cuánto
+# pesa lo acumulado y cuánto la lectura nueva (ver detectArucoMarkers).
+MARKER_SIDE_MEMORY = 0.98
+MARKER_SIDE_GAIN = 0.02
+# Identificación por giro: giro mínimo que cuenta, espera del READY, lectura de
+# la red, pausa al terminar y cada cuánto se informa lo que se ve.
+IDENT_TURN_DEG = 45
+IDENT_TIMEOUT_S = 8.0
+SETUP_RECV_TIMEOUT_S = 0.5
+SETUP_PAUSE_S = 0.5
+SETUP_DEBUG_INTERVAL_S = 1.0
+# Cámara (ver Base.setCamera): índices que se prueban, buffer, fps pedidos,
+# cuadros de arranque que se descartan antes y después de re-fijar la
+# exposición, y el control de subexposición.
+MAX_CAMERA_INDEX = 5
+CAMERA_BUFFER_FRAMES = 2
+CAMERA_FPS = 20
+CAMERA_WARMUP_FRAMES = 30
+CAMERA_REWARM_FRAMES = 10
+WHITE_PERCENTILE = 95
+UNDEREXPOSED_WHITE = 150
+# Resolución a la que se calibró la matriz de la cámara.
+CALIBRATION_RESOLUTION = (1920, 1080)
 
 
 def runOnThread(func):
@@ -493,30 +519,44 @@ class SimVision(object):
 
 
 class Base(object):
-    """
-    Clase Base para la gestión de un sistema de robots de enjambre con detección ArUco.
+    """La Base del enjambre: cámara, ArUco, protocolo UDP, conductas globales y logs.
 
-    El sistema de visión utiliza markers ArUco (DICT_4X4_50) para identificar y
-    localizar los robots. Cada robot lleva un marker cuyo ID corresponde al ID del robot.
-    La pose (x, y, ángulo) se calcula con solvePnP a partir de las esquinas detectadas.
+    Hay una sola instancia, la global `base`, que usan Robot, la GUI y el agente.
+    Cada robot lleva un marcador ArUco (DICT_4X4_50) cuyo ID es el ID del robot; la
+    pose sale de solvePnP sobre las esquinas del marcador y se publica relativa a
+    un marcador fijo de referencia que hace de origen del escenario.
 
     Atributos principales:
-        arucoDetector: Detector de markers ArUco inicializado con DICT_4X4_50.
-        markerSizeMm (float): Tamaño físico del marker en mm (configurado en JSON).
-        currentArucoDetections (dict): {robot_id (str): (x_mm, y_mm, angle_deg)}
-            Actualizado en cada frame procesado. Accedido por Robot.getPose().
-        robots (dict): Diccionario {id: Robot} de robots activos.
-        [resto de atributos igual que antes]
+    - robots (dict): {id: Robot} de los robots de la sesión.
+    - currentArucoDetections (dict): {id: (x_mm, y_mm, ángulo)} del último cuadro;
+      lo lee Robot.getPose.
+    - arucoDetector: detector ArUco configurado en configVisionSystem.
+    - markerSizeMm (float): lado físico de los marcadores.
+    - captureFps (float): ritmo real de la cámara, con el que se graba el video;
+      None en simulación.
+    - originOffsetX, originOffsetY (float): dónde cae el marcador de referencia en
+      el sistema de coordenadas publicado (ver configVisionSystem y _anchorOrigin).
+    - poseWaitTimeout (float): cuánto se espera una detección buena antes de dejar
+      sin responder un REQUEST_POSITION; el ArUco titila y el robot espera varios
+      segundos, así que rendirse en el primer cuadro malo sale caro.
+    - simMode, simVision, simConfig: modo simulación (--sim) y su fuente de visión.
+    - scenarioConfig (dict): sección 'scenario' del JSON, con la arena física.
+    - gui: la AttaBotGUI si la Base corre con interfaz, o None en la terminal.
     """
 
     def __init__(self):
+        """Deja todos los atributos en su valor inicial.
+
+        La configuración real la cargan readConfigFile y los config*. El ConsoleLog
+        se escribe desde varios hilos (UDP, GUI, consola, calibración), por eso tiene
+        su propio lock. Los avisos de la gramática vieja de comandos salen una vez por
+        verbo, no en cada comando.
+        """
         self.robots = {}
         self.robotsConfig = {}
         self.numRobots = int
         self.debug = False
         self.camera = None
-        # FPS que la cámara declara tras negociar el formato. Es el ritmo real
-        # al que se graba el video; None en sim, donde no hay cámara.
         self.captureFps = None
         self.cameraIndex = None
         self.cameraBackend = None
@@ -528,10 +568,7 @@ class Base(object):
         self.distance = []
         self.sock = None
         self.baseIP = ''
-        # Verbos de la gramática vieja ya avisados: el recordatorio sale una vez
-        # por verbo y no en cada comando, que sería ruido en medio de una corrida.
         self._legacyWarned = set()
-        # Comandos que propuso el agente y esperan BASE.AI_OK: [(destino, instr)].
         self._aiPendiente = []
         self.broadcastIP = ''
         self.port = int
@@ -539,13 +576,9 @@ class Base(object):
         self.pathVideo = ''
         self.pathPositionLogs = ''
         self.pathConsolelog = ''
-        # Handles de los CSV, vivos mientras dura la corrida (ver _openCsvLog)
         self._timeLogFile = self._timeLogWriter = None
         self._positionLogFile = self._positionLogWriter = None
         self._consoleLogFile = self._consoleLogWriter = None
-        # El ConsoleLog es el único que se escribe desde varios hilos: lo que
-        # llega por UDP y, desde que se loguean los comandos, también lo que
-        # mandan la GUI, la consola y la rutina de calibración.
         self._consoleLogLock = threading.Lock()
         self.cameraResolution = []
         self.newCameraMatriz = None
@@ -555,58 +588,42 @@ class Base(object):
         self.congregationActive = False
         self.leaderID = None
         self.robotPositions = {}
-        # --- ArUco ---
         self.arucoDetector = None
-        self.markerSizeMm = 80.0          # valor por defecto, sobreescrito desde JSON
-        self.currentArucoDetections = {}    # raw: {robot_id: (x_mm, y_mm, angle_deg)}
-        # Última salida cruda de detectMarkers, para que drawArucoDebug dibuje sin
-        # volver a detectar sobre el mismo frame (ver detectArucoMarkers).
+        self.markerSizeMm = 80.0
+        self.currentArucoDetections = {}
         self._lastCorners = ()
         self._lastIds = None
-        self._markerSidePx = None         # lado aparente medio, ver cameraFovMm
-        # Ancla del origen — ver _anchorOrigin. Vive acá y no en el cargador de
-        # configuración porque recalibrateOrigin la toca desde la GUI, que
-        # también existe en modo simulación.
+        self._markerSidePx = None
         self.originOffsetX = self.originOffsetY = 0.0
-        self._originAnchor = None     # (x, y) mm crudos del marker de referencia
-        self._originHist = []         # [(t, x, y)] aceptadas, ventana originWindowS
-        self._originOffHist = []      # [(t, x, y)] rechazadas seguidas
-        self.bigCircleRadius = 10         # radio visual en el resultsFrame (px)
-        self.cellSizeMm = 50.0            # tamaño de celda del mapa de cobertura en mm
-        self.coverageGrid = None          # grilla de cobertura: -1=libre, else robot_id
-        self.cellPx = 1                   # tamaño de celda en píxeles
-        self.gui = None                   # referencia a AttaBotGUI (None = modo terminal)
-        # --- Calibración por robot (CALIBRATE.robotId) ---
-        self._calib = None                # estado de la rutina activa, None = inactiva
-        # --- Modo simulación (--sim): visión desde Webots, robots en localhost ---
+        self._originAnchor = None
+        self._originHist = []
+        self._originOffHist = []
+        self.bigCircleRadius = 10
+        self.cellSizeMm = 50.0
+        self.coverageGrid = None
+        self.cellPx = 1
+        self.gui = None
+        self._calib = None
         self.simMode = False
-        self.simVision = None             # instancia de SimVision
-        self.simConfig = {}               # sección 'simulation' del JSON
-        self.scenarioConfig = {}          # sección 'scenario' del JSON (arena física)
-        # Cuánto esperar una detección ArUco buena antes de dejar sin responder un
-        # REQUEST_POSITION. El ArUco titila por posición y el timeout del firmware
-        # es de 5s, así que rendirse en el primer frame malo sale carísimo.
-        self.poseWaitTimeout = 0.5        # s
-        self.logTag = ''                  # 'SIM_' en los nombres de log de sim
-        # --- Enjambre: broadcast periódico de posiciones (dispersión/flocking) ---
+        self.simVision = None
+        self.simConfig = {}
+        self.scenarioConfig = {}
+        self.poseWaitTimeout = 0.5
+        self.logTag = ''
         self._lastNeighborCast = 0.0
-        # Throttle del aviso de envío fallido (ver sendInstruction)
         self._lastSendErrorLog = 0.0
 
 
     def arenaMm(self):
-        """
-        Arena FÍSICA del escenario en curso, en mm: (ancho, alto).
+        """Devuelve la arena FÍSICA del escenario en curso: dónde el robot PUEDE estar.
 
-        Es dónde el robot PUEDE ESTAR, y no debe confundirse con el recorte que
-        ve la cámara (cameraFovMm), que es dónde la base puede MEDIRLO. El FOV
-        suele ser más chico: con la C920 a 1280px y 39/23 mm/px son 2170x1221mm
-        contra una arena de 2400x1750. Mientras la arena la definía el FOV, un
-        destino perfectamente alcanzable como 2200|850 lo rechazaba el firmware
-        con 'GT objetivo fuera de la arena' (2026-07-29).
+        No es lo mismo que el recorte que ve la cámara (cameraFovMm), que es dónde la
+        Base puede MEDIRLO y suele ser más chico: con la arena definida por el recorte,
+        el firmware rechazaba destinos alcanzables. Sale de la sección 'scenario': el
+        preset para esta cantidad de robots si hay uno, si no 'arena_mm'.
 
-        Sale de la sección 'scenario': 'presets' por cantidad de robots si hay
-        uno para este N, si no 'arena_mm'.
+        Retorna:
+        - tuple: (ancho_mm, alto_mm).
         """
         sc = self.scenarioConfig
         presets = sc.get('presets', {})
@@ -616,21 +633,17 @@ class Base(object):
 
 
     def cameraFovMm(self):
-        """Recorte observable por la cámara, en mm: (ancho, alto). Ver arenaMm().
+        """Devuelve el recorte que ve la cámara, en mm (ver arenaMm).
 
-        La escala sale de los markers que se están viendo (tamaño físico sobre
-        lado aparente), no de la constante `mmPixel` del JSON. Esa constante se
-        midió a mano una vez y quedó en 39/23 = 1.70 mm/px, contra los 2.61 mm/px
-        que dan los markers de 100mm a 38.3px — reporta el 65% de la escala real.
-        Y como el resto del sistema trabaja en la escala de los markers,
-        `cameraFovMm` devolvía un recorte de 2131x1156mm cuando la cámara ve
-        ~3284x1782. Se notaba: en las corridas del 13-08 los robots recorren
-        1603mm en Y, más de lo que ese FOV admite, así que el aviso de 'destino
-        fuera del FOV' saltaba sobre destinos perfectamente visibles. `mmPixel`
-        queda de respaldo para antes del primer marker y para el modo simulación.
+        La escala sale de los marcadores que se están viendo (tamaño físico sobre
+        lado aparente), que es la misma con la que solvePnP resuelve las poses. La
+        constante mmPixel del JSON se midió a mano y reportaba el 65% de la escala
+        real; queda solo de respaldo antes del primer marcador y en simulación. Se usa
+        el recorte real (roi), porque el cuadro que se procesa ya viene cortado por la
+        corrección de distorsión.
 
-        Se usa el recorte real (`roi`) y no la resolución de captura: el frame
-        que se procesa ya viene cortado por getOptimalNewCameraMatrix.
+        Retorna:
+        - tuple: (ancho_mm, alto_mm).
         """
         mmpx = self.mmPixel
         if self._markerSidePx:
@@ -642,14 +655,15 @@ class Base(object):
 
 
     def warnIfOutsideFov(self, instruction):
-        """
-        Avisa si una instrucción con destino apunta fuera de lo que ve la cámara.
+        """Avisa si un GT o un MEET apunta fuera de lo que ve la cámara.
 
-        El destino es LEGAL mientras caiga en la arena física (ver arenaMm), pero
-        si además cae fuera del FOV el robot llega a ciegas: la cámara deja de
-        publicar su pose y se queda quieto esperando coordenadas. Con EKF_NAV|1
-        sigue por odometría, sin eso se congela. Esto no bloquea nada — solo
-        evita el diagnóstico equivocado de 'el robot se colgó'.
+        El destino es válido mientras caiga en la arena física, pero si además queda
+        fuera del recorte de la cámara el robot llega a ciegas: la Base deja de
+        publicar su pose y el robot se queda esperando, salvo con EKF_NAV|1. No
+        bloquea nada; evita diagnosticar "el robot se colgó".
+
+        Parámetros:
+        - instruction (str): la instrucción, sin destino (p. ej. 'GT|1200|850').
         """
         parts = instruction.split('|')
         if parts[0] not in ('GT', 'MEET') or len(parts) < 3:
@@ -673,7 +687,11 @@ class Base(object):
 
 
     def log(self, msg: str):
-        """Muestra un mensaje en el log de la GUI o en la terminal si no hay GUI."""
+        """Muestra un mensaje en el log de la GUI, o en la terminal si no hay GUI.
+
+        Parámetros:
+        - msg (str): el mensaje.
+        """
         if self.gui is not None:
             self.gui.logSignal.emit(msg)
         else:
@@ -685,20 +703,30 @@ class Base(object):
     # =========================================================================
 
     def _medianGate(self, mid, x, y, ang):
-        """Mediana de las últimas 3 lecturas del marker (ventana 0.5s).
+        """Filtra la pose de un marcador con la mediana de sus últimas lecturas.
 
-        Un misread de UN frame (identidad confundida, esquina mal refinada)
-        queda en minoría y no sale de acá; un cambio real sostenido gana la
-        mediana al segundo frame. El ángulo se decide por distancia circular
-        para no romperse en el wrap 359°↔1°. Costo: ~1 frame de retardo, y la
-        navegación muestrea con el robot quieto, así que no le pesa.
+        Toma las últimas MEDIAN_READINGS lecturas dentro de MEDIAN_WINDOW_S. Un error
+        de UN cuadro (identidad confundida, esquina mal refinada) queda en minoría y
+        no pasa; un cambio real sostenido gana la mediana al cuadro siguiente. El
+        ángulo se elige por distancia circular, para no romperse en el salto de 359 a
+        1 grado. Cuesta un cuadro de retardo, que no pesa porque la navegación mide
+        con el robot quieto.
+
+        Parámetros:
+        - mid (str): ID del marcador.
+        - x (float): posición x cruda, en mm.
+        - y (float): posición y cruda, en mm.
+        - ang (float): ángulo, en grados.
+
+        Retorna:
+        - tuple: (x, y, ángulo) filtrados.
         """
         import time as _t
         now = _t.time()
-        hist = [h for h in self._poseHist.get(mid, []) if now - h[0] <= 0.5]
+        hist = [h for h in self._poseHist.get(mid, []) if now - h[0] <= MEDIAN_WINDOW_S]
         hist.append((now, x, y, ang))
-        self._poseHist[mid] = hist[-3:]
-        if len(self._poseHist[mid]) < 3:
+        self._poseHist[mid] = hist[-MEDIAN_READINGS:]
+        if len(self._poseHist[mid]) < MEDIAN_READINGS:
             return (x, y, ang)
         xs, ys, angs = zip(*[(h[1], h[2], h[3]) for h in self._poseHist[mid]])
         angMed = min(angs, key=lambda a: sum(
@@ -706,44 +734,26 @@ class Base(object):
         return (sorted(xs)[1], sorted(ys)[1], angMed)
 
     def _anchorOrigin(self, refX, refY):
-        """Ancla el origen del escenario al marker de referencia, con memoria.
+        """Ancla el origen del escenario al marcador de referencia, con memoria.
 
-        El origen se recalculaba desde cero en CADA cuadro, y eso resultó ser la
-        mayor fuente de error del sistema de visión. La posición 3D de un marker
-        sale de solvePnP: (X, Y) = Z·(pixel − centro)/f. La profundidad Z de un
-        cuadrado de 38px es el eje mal condicionado del problema — medido sobre
-        el video del 13-08 (sesión 12-52, 1990 detecciones), las esquinas del
-        marker 0 tienen σ=0.7px y su Z oscila σ=106mm con un rango de 489mm,
-        mientras que los markers de los robots, más limpios, se quedan en
-        σ=29-50mm con σ=0.2-0.3px de esquina. Como X e Y son proporcionales a Z, correlación −1.000 medida,
-        ese temblor de profundidad **arrastra el origen** a lo largo de la recta
-        que une la cámara con el marker.
+        La profundidad que da solvePnP para un marcador chico es ruidosa, y como x e
+        y son proporcionales a ella, el temblor arrastra la posición del marcador a lo
+        largo de la recta cámara-marcador. Si el origen se recalculara con cada
+        lectura, ese arrastre aparecería como TODOS los robots moviéndose juntos sin
+        que ninguno se mueva. Como el marcador de referencia está fijo al piso, el
+        ancla es la mediana de sus lecturas en una ventana de originWindowS, y una
+        lectura a más de originJumpMm no la mueve. No corrige la deriva lenta de la
+        profundidad (decenas de segundos): el ancla la sigue, como un corrimiento
+        uniforme del marco que no se confunde con el movimiento de un robot.
 
-        Y como todas las poses se publican relativas al origen, el arrastre
-        aparece en los logs como TODOS los robots moviéndose juntos, la misma
-        distancia y en la misma dirección, sin que ninguno se haya movido: 547
-        episodios de ≥40mm en 9 sesiones, con la dirección clavada en 27° (σ de
-        1.5° entre sesiones de dos días distintos), que es exactamente el rumbo
-        del marker 0 visto desde la cámara. Eso es lo que veníamos anotando como
-        deriva del EKF.
+        Si la desviación se sostiene originResyncS, el marcador se movió de verdad: se
+        re-ancla ahí, se avisa y se escribe ORIGIN_RESYNC en el ConsoleLog, porque las
+        poses de antes y de después están en marcos distintos. El análisis completo
+        del problema está en el historial de git (commit 5236604).
 
-        La cura es no volver a derivar el origen de una sola lectura ruidosa: el
-        marker de referencia está clavado al piso, así que su posición verdadera
-        es constante y se puede promediar. El ancla es la mediana de las lecturas
-        aceptadas en una ventana, y una lectura que se aleja más de
-        `originJumpMm` no la mueve. Corriendo esto sobre las mismas 1990
-        lecturas, el salto del origen entre cuadros baja de p95 66mm / máx 131mm
-        a p95 1.0mm / máx 38mm, sin re-anclajes falsos. Lo que NO arregla es la
-        excursión lenta de Z (decenas de segundos): el ancla la sigue, y queda
-        como un corrimiento uniforme y lento del marco — mucho menos dañino que
-        un salto, porque no se confunde con movimiento de un robot.
-
-        Con una excepción que importa, porque en la práctica el marker SÍ se
-        mueve: si alguien lo levanta y lo pone en otro lado, las lecturas nuevas
-        quedan desviadas de forma sostenida. Cuando eso dura `originResyncS`, el
-        marco cambió de verdad, hay que re-anclar ahí y **decirlo**, porque las
-        poses de antes y de después del re-anclaje están en marcos distintos y no
-        son comparables.
+        Parámetros:
+        - refX (float): posición x cruda del marcador de referencia, en mm.
+        - refY (float): posición y cruda del marcador de referencia, en mm.
         """
         now = time.time()
 
@@ -756,8 +766,6 @@ class Base(object):
 
         ax, ay = self._originAnchor
         if math.hypot(refX - ax, refY - ay) > self.originJumpMm:
-            # Lectura implausible para un marker que no debería moverse: el ancla
-            # se congela. Si la desviación se sostiene, no era ruido.
             self._originOffHist = [h for h in self._originOffHist
                                    if now - h[0] <= self.originResyncS * 2]
             self._originOffHist.append((now, refX, refY))
@@ -792,15 +800,12 @@ class Base(object):
 
 
     def recalibrateOrigin(self):
-        """Tira el ancla: la próxima lectura del marker de referencia manda.
+        """Suelta el ancla: la próxima lectura del marcador de referencia manda.
 
-        Es el camino explícito para cuando alguien mueve el marker a propósito.
-        `_anchorOrigin` termina dándose cuenta solo, pero tarda `originResyncS`
-        en convencerse — a propósito, porque esa demora es lo que lo hace inmune
-        al temblor. Con el botón no hay nada que deducir: se sabe que se movió.
-
-        El botón de la GUI ('Recalibrar origen') ya llamaba a este método y el
-        método no existía, así que hasta ahora tiraba AttributeError.
+        Es el camino explícito para cuando alguien mueve el marcador a propósito
+        (botón 'Recalibrar origen' de la GUI). _anchorOrigin termina dándose cuenta
+        solo, pero tarda originResyncS a propósito, porque esa demora es la que lo
+        hace inmune al temblor.
         """
         self._originAnchor = None
         self._originHist = []
@@ -810,32 +815,30 @@ class Base(object):
 
 
     def detectArucoMarkers(self, frame):
-        """
-        Detecta ArUco markers en el frame BGR y retorna poses en mm y grados.
+        """Detecta los marcadores ArUco del cuadro y devuelve sus poses.
 
-        Reemplaza completamente el sistema de detección por círculos de color.
-        Usa solvePnP con SOLVEPNP_IPPE_SQUARE para obtener posición 3D y orientación
-        de cada marker visible. Las coordenadas se expresan en el plano de la cámara:
-            - X positivo: derecha
-            - Y positivo: abajo
-            - El ángulo es el heading del robot en el plano XY (0° = derecha, CW positivo)
+        Detecta a resolución completa: los marcadores miden unas decenas de píxeles y
+        a media resolución quedan al borde del fallo. Guarda el resultado crudo para
+        que drawArucoDebug dibuje sin volver a detectar, porque detectMarkers es lo
+        más caro del cuadro. Descarta lo que mida menos de minMarkerSidePx de lado
+        (falsos positivos). La pose sale de solvePnP (IPPE_SQUARE); el ángulo, de las
+        aristas del marcador si angleFromCorners está activo (ver configVisionSystem).
+        Cada pose pasa por _medianGate. Con el lado aparente se actualiza la escala
+        real de la imagen (ver cameraFovMm), con un promedio exponencial.
+
+        Después ancla el origen al marcador de referencia y expresa las demás poses
+        relativas a él, sumando el angleOffset propio de cada robot (marcador pegado
+        algo girado). Coordenadas del plano de la cámara: x a la derecha, y hacia
+        abajo, ángulo 0 a la derecha y creciendo en sentido horario.
 
         Parámetros:
-        - frame (ndarray): Frame BGR de la cámara ya corregido por distorsión.
+        - frame (ndarray): cuadro BGR ya corregido por distorsión.
 
         Retorna:
-        - dict: {marker_id (str): (x_mm, y_mm, angle_deg)}
-                Los IDs son strings para compatibilidad con el resto del sistema.
-                Retorna {} si no se detecta ningún marker.
+        - dict: {id (str): (x_mm, y_mm, ángulo)}; vacío si no hay marcadores.
         """
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        # Detección a resolución completa: a 2.5m de altura el marker de 80mm ocupa
-        # solo ~47px — a media resolución baja a ~24px (3.9px/celda), límite de fallo.
         corners, ids, _ = self.arucoDetector.detectMarkers(gray)
-        # detectMarkers cuesta 18ms de los 50 que dura la ventana de procesamiento,
-        # y drawArucoDebug lo repetía sobre este mismo frame — con debug_enable en
-        # true (la config del lab) eso era el 36% del presupuesto gastado dos veces.
-        # Se guarda el resultado para que el dibujo lo reuse en vez de re-detectar.
         self._lastCorners, self._lastIds = corners, ids
 
         detectedPoses = {}
@@ -843,8 +846,6 @@ class Base(object):
         if ids is None:
             return detectedPoses
 
-        # Puntos 3D del marker en coordenadas locales (metros)
-        # Orden: top-left, top-right, bottom-right, bottom-left
         halfSize = (self.markerSizeMm / 1000.0) / 2.0
         objectPoints = np.array([
             [-halfSize,  halfSize, 0.0],
@@ -853,14 +854,13 @@ class Base(object):
             [-halfSize, -halfSize, 0.0]
         ], dtype=np.float32)
 
-        # Paso 1: resolver pose de todos los markers y buscar el de referencia
-        rawPositions = {}  # {str(id): (raw_x_mm, raw_y_mm, angle_deg)}
+        rawPositions = {}
         for i, marker_id in enumerate(ids.flatten()):
             imagePoints = corners[i][0].astype(np.float32)
             side = sum(float(np.linalg.norm(imagePoints[j] - imagePoints[(j + 1) % 4]))
                        for j in range(4)) / 4.0
             if side < getattr(self, 'minMarkerSidePx', 0.0):
-                continue      # blob demasiado chico para ser un marker real
+                continue
             success, rvec, tvec = cv2.solvePnP(
                 objectPoints, imagePoints,
                 self.cameraMatriz, self.distance,
@@ -871,9 +871,6 @@ class Base(object):
             raw_x = float(tvec[0][0]) * 1000.0
             raw_y = float(tvec[1][0]) * 1000.0
             if getattr(self, 'angleFromCorners', False):
-                # Dirección +x del marker medida sobre sus dos aristas
-                # horizontales (TL→TR y BL→BR), en coordenadas sin distorsión.
-                # No usa el rvec → inmune al flip de IPPE.
                 und = cv2.undistortPoints(imagePoints.reshape(-1, 1, 2),
                                           self.cameraMatriz,
                                           self.distance).reshape(4, 2)
@@ -885,19 +882,13 @@ class Base(object):
                 angle_deg = round(float(np.degrees(angle_rad) % 360), 1)
             rawPositions[str(marker_id)] = self._medianGate(
                 str(marker_id), raw_x, raw_y, angle_deg)
-            # Escala real de la imagen, medida sobre los markers en vez de
-            # declarada a mano: mm/px = tamaño físico / lado aparente. Es la
-            # misma razón con la que solvePnP resuelve las poses, así que el FOV
-            # y las coordenadas quedan en la misma escala por construcción.
             self._markerSidePx = (side if self._markerSidePx is None
-                                  else 0.98 * self._markerSidePx + 0.02 * side)
+                                  else MARKER_SIDE_MEMORY * self._markerSidePx + MARKER_SIDE_GAIN * side)
 
-        # Paso 2: si hay marker de referencia visible, anclar origen a él
         if self.referenceMarkerId and self.referenceMarkerId in rawPositions:
             ref_x, ref_y, _ = rawPositions[self.referenceMarkerId]
             self._anchorOrigin(ref_x, ref_y)
 
-        # Paso 3: calcular poses relativas al origen
         for marker_id_str, (raw_x, raw_y, angle_deg) in rawPositions.items():
             if marker_id_str == self.referenceMarkerId:
                 detectedPoses[marker_id_str] = (self.originOffsetX,
@@ -905,7 +896,6 @@ class Base(object):
                 continue
             x_mm = round(raw_x - self.originXmm + self.originOffsetX, 1)
             y_mm = round(raw_y - self.originYmm + self.originOffsetY, 1)
-            # Aplicar offset de ángulo por robot (compensa marker montado rotado)
             offset = 0.0
             if marker_id_str in self.robots:
                 offset = self.robots[marker_id_str].angleOffset
@@ -916,23 +906,17 @@ class Base(object):
 
 
     def drawArucoDebug(self, frame):
-        """
-        Dibuja los markers detectados sobre el frame para depuración visual.
-
-        Muestra los ejes de coordenadas de cada marker y su ID.
-        Solo se llama cuando self.debug está activado.
+        """Dibuja sobre el cuadro los marcadores detectados, sus ejes y su pose.
 
         Reusa la detección que acaba de hacer detectArucoMarkers sobre este mismo
-        frame (processFrame llama a una y después a la otra, sin leer la cámara en
-        el medio), en vez de volver a correr detectMarkers. El solvePnP de acá sí
-        se repite a propósito: son 0.09ms para 4 markers y guardarse los rvec/tvec
-        sería estado extra para no ahorrar nada medible.
+        cuadro. solvePnP sí se repite, porque es barato y guardar sus resultados
+        sería estado de más.
 
         Parámetros:
-        - frame (ndarray): Frame BGR donde dibujar las anotaciones.
+        - frame (ndarray): cuadro BGR donde dibujar.
 
         Retorna:
-        - ndarray: Frame anotado.
+        - ndarray: el cuadro anotado.
         """
         corners, ids = self._lastCorners, self._lastIds
 
@@ -958,7 +942,6 @@ class Base(object):
                     cv2.drawFrameAxes(frame, self.cameraMatriz, self.distance,
                                       rvec, tvec, self.markerSizeMm / 1000.0 * 0.5)
 
-                    # Texto con pose encima del marker
                     cx = int(np.mean(corners[i][0][:, 0]))
                     cy = int(np.mean(corners[i][0][:, 1]))
                     if str(marker_id) in self.currentArucoDetections:
@@ -975,23 +958,20 @@ class Base(object):
     # =========================================================================
 
     def searchRobotsAruco(self, robots):
-        """
-        Detecta qué robots están visibles en el frame actual por su marker ArUco.
+        """Devuelve qué robots configurados se ven en el cuadro actual.
 
-        Reemplaza searchRobotsColor. Con ArUco el ID del marker es directamente el
-        ID del robot, por lo que no se necesita correlación de colores ni distancias.
+        El marcador de referencia no es un robot y se excluye.
 
         Parámetros:
-        - robots (dict): Configuración de robots desde el JSON.
+        - robots (dict): sección 'robots' de la configuración.
 
         Retorna:
-        - foundRobots (set): IDs (str) de robots detectados visualmente.
-        - foundColors (set): Set vacío — mantenido por compatibilidad con processFoundRobots.
+        - tuple: (IDs de los robots vistos, conjunto vacío). El segundo valor queda por
+          compatibilidad con quien la llama.
         """
         foundRobots = set()
 
         for robotId in robots.keys():
-            # El marker de referencia (origen del escenario) no es un robot
             if robotId == self.referenceMarkerId:
                 continue
             if robotId in self.currentArucoDetections:
@@ -1001,14 +981,10 @@ class Base(object):
 
 
     def processFoundRobots(self, foundRobots):
-        """
-        Crea instancias de Robot para cada robot encontrado y los ordena por ID.
-
-        Versión simplificada para ArUco: ya no necesita eliminar colores no usados
-        porque no existe el diccionario frameColors.
+        """Crea un Robot por cada ID encontrado, ordenados por ID.
 
         Parámetros:
-        - foundRobots (set): IDs de robots detectados visualmente.
+        - foundRobots (set): IDs de los robots vistos.
         """
         self.robots = {robot: Robot(robot, self.robotsConfig) for robot in sorted(foundRobots, key=int)}
         if self.gui is not None:
@@ -1016,25 +992,22 @@ class Base(object):
 
 
     def setupRobots(self, robotIP, robotsIPs, configuredRobots):
-        """
-        Asocia una dirección IP a un robot en función de la detección del sistema de visión.
+        """Un paso de la identificación por giro: qué IP corresponde a qué marcador.
 
-        Si no se proporciona una dirección IP se selecciona una de robotsIPs, después se
-        gira el robot para identificar cuál se mueve y se le asigna la dirección IP
-        seleccionada.
+        Si todavía no hay una IP en prueba, guarda el ángulo de cada robot (para
+        comparar contra ese instante y no cuadro a cuadro, así un giro con cuadros
+        atrasados no se ve en pedazos) y manda girar al robot de la próxima IP. Si ya
+        la hay, busca qué marcador giró. Al terminar las IPs, lista los robots.
 
-        Parameters:
-        - robotIP (str o None): Dirección IP actual del robot.
-        - robotsIPs (list): Lista de direcciones IP disponibles para asignar a los robots.
-        - configuredRobots (set): Conjunto de IDs de robots ya configurados.
+        Parámetros:
+        - robotIP (str): IP en prueba, o None para empezar con la siguiente.
+        - robotsIPs (list): IPs que faltan asignar.
+        - configuredRobots (set): IDs ya asignados.
 
-        Returns:
-        - tuple: (robotIP, isValidFrame)
+        Retorna:
+        - tuple: (IP en prueba o None, si el cuadro sirve para comparar).
         """
         if robotIP is None:
-            # Snapshot del ángulo de cada robot ANTES del giro de identificación.
-            # Comparar contra el snapshot (y no frame-a-frame) evita que el giro
-            # se vea "en cachitos" <45° cuando hay frames atrasados en el buffer.
             self._setupAngleSnapshot = {}
             for robot in self.robots.values():
                 pose = robot.getPose()
@@ -1050,16 +1023,13 @@ class Base(object):
 
         if len(robotsIPs) == 0:
             self.printRobots()
-            time.sleep(0.5)
+            time.sleep(SETUP_PAUSE_S)
 
         return robotIP, isValidFrame
 
 
     def printRobots(self):
-        """
-        Imprime la lista de robots encontrados y envía una instrucción para que
-        cada robot gire 90 grados en sentido antihorario.
-        """
+        """Lista los robots con su IP y les manda girar 90 grados, como confirmación."""
         print('Robots encontrados: ')
         for robot in self.robots.values():
             self.sendInstruction(robot.IP, ['TURN|-90'], False)
@@ -1067,18 +1037,17 @@ class Base(object):
 
 
     def setupRobotIP(self, robotsIPs, configuredRobots):
-        """
-        Asocia una dirección IP a un robot en función de su desplazamiento angular.
+        """Asigna la IP en prueba al robot que giró.
 
-        Con ArUco, el desplazamiento se detecta directamente desde el cambio de ángulo
-        del marker, sin necesidad de comparar círculos de color.
+        Compara el ángulo actual de cada robot contra el guardado al empezar el giro,
+        y el primero que giró IDENT_TURN_DEG o más se queda con la IP. Si un robot no
+        se veía al guardar los ángulos, toma su referencia en el primer cuadro en que
+        aparece (si no, su giro nunca podría medirse). Cada SETUP_DEBUG_INTERVAL_S
+        informa por terminal lo que ve.
 
-        Parameters:
-        - robotsIPs (list): Lista de direcciones IP disponibles para los robots.
-        - configuredRobots (set): Conjunto de IDs de robots ya configurados.
-
-        Returns:
-        - None
+        Parámetros:
+        - robotsIPs (list): IPs que faltan asignar; se le quita la asignada.
+        - configuredRobots (set): IDs ya asignados; se le agrega el nuevo.
         """
         for robot in self.robots.values():
             if robot.id in configuredRobots:
@@ -1088,18 +1057,13 @@ class Base(object):
             snapshot = getattr(self, '_setupAngleSnapshot', {})
             refAngle = snapshot.get(robot.id)
 
-            # Inicialización tardía: si el robot no era visible cuando se tomó el
-            # snapshot, se quedaba con ref=None PARA SIEMPRE en este intento y el
-            # desplazamiento nunca podía calcularse (visto 2026-07-27: el robot
-            # giró 87° y el giro se descartó por esto). Al primer frame en que
-            # aparezca, se ancla la referencia.
             if refAngle is None and pose != (-1, -1, -1):
                 snapshot[robot.id] = pose[2]
                 self._setupAngleSnapshot = snapshot
                 continue
 
             now = time.time()
-            if now - getattr(self, '_setupDbgTime', 0) >= 1.0:
+            if now - getattr(self, '_setupDbgTime', 0) >= SETUP_DEBUG_INTERVAL_S:
                 self._setupDbgTime = now
                 visible = pose != (-1, -1, -1)
                 print(f"[Setup-dbg] Robot {robot.id}: visible={visible} "
@@ -1110,7 +1074,7 @@ class Base(object):
                 continue
 
             angularDisp = robot.angularDisplacement(refAngle, pose[2])
-            if abs(angularDisp) >= 45:
+            if abs(angularDisp) >= IDENT_TURN_DEG:
                 robotIP = robotsIPs.pop()
                 robot.setupIP(robotIP)
                 configuredRobots.add(robot.id)
@@ -1120,25 +1084,21 @@ class Base(object):
 
 
     def assignConfiguredAddresses(self, foundRobots, configuredRobots):
-        """
-        Asocia marker → IP desde el JSON, saltándose el giro de identificación.
+        """Asocia marcador e IP desde configSystem.json, sin el giro de identificación.
 
-        El giro de identificación existe para descubrir qué IP corresponde a qué
-        marker, pero en el banco eso lo sabe el operador: es él quien pega el
-        marker en el robot. Declarándolo en configSystem.json (robots.<id>.ip) la
-        asociación es determinista, instantánea y —sobre todo— no depende de que
-        el robot gire bien: un robot con el giro comprometido no se asociaba
-        nunca, o peor, le robaba la IP al marker vecino.
-
-        Solo se aplica si TODOS los markers detectados tienen 'ip' declarada; si
-        falta alguna se cae al giro de identificación de siempre.
+        El giro existe para descubrir qué IP corresponde a qué marcador, pero en el
+        laboratorio eso lo sabe quien pegó el marcador. Declarándolo en
+        robots.<id>.ip la asociación es inmediata y no depende de que el robot gire
+        bien. Solo se aplica si todos los marcadores vistos tienen IP declarada y no
+        se repiten; si no, se usa el giro. No usa printRobots, que haría girar a los
+        robots.
 
         Parámetros:
-        - foundRobots (set/list): IDs de marker detectados por la cámara.
-        - configuredRobots (set): Conjunto de IDs ya configurados (se llena aquí).
+        - foundRobots (set): IDs de los marcadores vistos.
+        - configuredRobots (set): IDs ya asignados; se le agregan los nuevos.
 
-        Returns:
-        - bool: True si asignó todas las direcciones (se puede omitir el giro).
+        Retorna:
+        - bool: True si asignó todas las IPs.
         """
         ips = {}
         for rid in foundRobots:
@@ -1156,8 +1116,6 @@ class Base(object):
             if robot.id in ips:
                 robot.setupIP(ips[robot.id])
                 configuredRobots.add(robot.id)
-        # No se usa printRobots(): ese manda TURN|-90 a cada robot, justamente
-        # el giro que este camino busca evitar.
         print('[Setup] Identidad tomada de configSystem.json (sin giro):')
         for robot in self.robots.values():
             print(f'\t{robot.id}. {robot.name}, con IP: {robot.IP}')
@@ -1165,15 +1123,13 @@ class Base(object):
 
 
     def assignSimAddresses(self, configuredRobots):
-        """
-        Asigna direcciones a los robots en modo simulación.
+        """Asigna las direcciones de los robots en simulación.
 
-        En Webots cada controller escucha en 127.0.0.1:(puerto_base + id), así
-        que la asociación id → dirección es directa, sin la rutina de giro
-        del lab.
+        En Webots cada controller escucha en robot_host:(robot_port_base + id), así
+        que la asociación es directa, sin giro.
 
         Parámetros:
-        - configuredRobots (set): Conjunto de IDs ya configurados (se llena aquí).
+        - configuredRobots (set): IDs ya asignados; se le agregan todos.
         """
         host = self.simConfig.get('robot_host', '127.0.0.1')
         portBase = int(self.simConfig.get('robot_port_base', self.port))
@@ -1184,21 +1140,22 @@ class Base(object):
 
 
     def setupMoveRobot(self, robotsIPs):
-        """
-        Envía instrucciones para girar al último robot de la lista robotsIPs.
+        """Manda girar al robot de la última IP de la lista y espera su READY.
 
-        Parameters:
-        - robotsIPs (list): Lista de direcciones IP disponibles para los robots.
+        Espera hasta IDENT_TIMEOUT_S, leyendo la red cada SETUP_RECV_TIMEOUT_S.
 
-        Returns:
-        - str: La dirección IP asignada al robot.
+        Parámetros:
+        - robotsIPs (list): IPs que faltan asignar.
+
+        Retorna:
+        - str: la IP del robot que se mandó girar.
         """
         robotIP = robotsIPs[-1]
         instructions = ['TURN|90', 'MESSAGE_BASE|1']
         self.sendInstruction(robotIP, instructions, False)
 
-        self.sock.settimeout(0.5)
-        deadline = time.time() + 8.0
+        self.sock.settimeout(SETUP_RECV_TIMEOUT_S)
+        deadline = time.time() + IDENT_TIMEOUT_S
         while time.time() < deadline:
             try:
                 data, addr = self.sock.recvfrom(1024)
@@ -1219,17 +1176,10 @@ class Base(object):
     # =========================================================================
 
     def readConfigFile(self, filePath):
-        """
-        Lee un archivo de configuración JSON y aplica las configuraciones del sistema.
-
-        Cambios respecto al sistema de círculos:
-        - Se elimina la sección 'colors' del JSON.
-        - Se elimina 'circles_radius' y 'distance_between_centers'.
-        - Se agrega 'marker_size_mm' en vision_system.
-        - Se elimina el campo 'colors' de cada robot en la sección 'robots'.
+        """Lee configSystem.json y aplica cada sección.
 
         Parámetros:
-        - filePath (str): La ruta del archivo de configuración JSON.
+        - filePath (str): ruta del archivo.
         """
         with open(filePath, 'r') as file:
             configuration = json.load(file)
@@ -1247,11 +1197,12 @@ class Base(object):
 
 
     def generalConfig(self, configuration):
-        """
-        Configura las opciones generales del sistema a partir de un diccionario de configuración.
+        """Aplica la sección 'general': modo de depuración y carpetas de salida.
+
+        Crea las carpetas de video y logs si no existen.
 
         Parámetros:
-        - configuration (dict): Configuración general del sistema.
+        - configuration (dict): sección 'general' del JSON.
         """
         self.debug = configuration['debug_enable']
 
@@ -1270,26 +1221,28 @@ class Base(object):
 
 
     def configUdp(self, configuration):
-        """
-        Configura la comunicación UDP para el sistema.
+        """Abre el socket UDP del protocolo.
+
+        Si 'telemetry_port' está en el JSON, abre además un socket aparte para
+        espejar las poses a localhost (el puente ROS 2), igual con cámara que en
+        simulación. En simulación la Base toma 127.0.0.1:puerto, adonde mandan todo
+        los controllers de Webots; sin SO_REUSEPORT a propósito, para que
+        base_camera.py, que arranca después, entre en modo solo cámara. Por eso en sim
+        la Base se inicia ANTES que Webots. Con robots reales, en Linux el socket se
+        ata a la interfaz de red configurada y se liga a 0.0.0.0, para no fallar si la
+        IP de la Base todavía no está asignada; la interfaz ya restringe el tráfico.
 
         Parámetros:
-        - configuration (dict): Configuración UDP.
+        - configuration (dict): sección 'udp_communication' del JSON.
         """
         self.port = configuration['port']
 
-        # Espejo de poses a localhost para consumidores externos (el puente ROS 2).
-        # Socket aparte para no tocar el de control, y antes del return de simMode
-        # para que funcione igual con cámara real que con Webots. 0/ausente = apagado.
         self.telemetryPort = configuration.get('telemetry_port', 0)
         self.telemetrySock = None
         if self.telemetryPort:
             self.telemetrySock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
         if self.simMode:
-            # La base toma 127.0.0.1:6060 — los controllers de Webots mandan
-            # todo ahí. Sin SO_REUSEPORT a propósito: si base_camera.py llega
-            # después, su bind falla y entra en modo solo-cámara (feed CAM).
             self.baseIP = '127.0.0.1'
             self.broadcastIP = '127.0.0.1'
             self.networkInterface = None
@@ -1330,9 +1283,6 @@ class Base(object):
 
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2**20)
 
-        # Bind en 0.0.0.0 para evitar [Errno 99] cuando base_ip no está asignada
-        # a la interfaz en el momento del bind. SO_BINDTODEVICE (Linux) ya restringe
-        # el tráfico a la interfaz correcta (enp3s0), por lo que el bind amplio es seguro.
         bindAddress = '0.0.0.0' if platform.system() == 'Linux' else self.baseIP
         try:
             self.sock.bind((bindAddress, self.port))
@@ -1346,19 +1296,31 @@ class Base(object):
 
 
     def configVisionSystem(self, configuration):
-        """
-        Configura el sistema de visión con soporte ArUco.
+        """Configura la cámara, su calibración y el detector ArUco.
 
-        Cambios respecto al sistema de círculos:
-        - Inicializa el detector ArUco con DICT_4X4_50.
-        - Lee marker_size_mm desde la configuración.
-        - Elimina la configuración de circles_radius y distance_between_centers.
+        - La matriz de la cámara se calibró a CALIBRATION_RESOLUTION; si se captura a
+          otra, se escala. La corrección de distorsión se pre-calcula como mapas,
+          porque remap es varias veces más rápido que undistort.
+        - angle_from_corners (por defecto sí): el ángulo sale de las aristas del
+          marcador en vez del rvec de solvePnP. Con cámara cenital, IPPE_SQUARE tiene
+          dos soluciones casi empatadas y el desempate parpadea, lo que daba unos 4
+          grados de ruido con el robot quieto.
+        - El origen es el marcador reference_marker_id. origin_offset_mm dice dónde
+          cae ese marcador en el sistema publicado: ópticamente conviene tenerlo cerca
+          del centro del cuadro, pero el (0,0) del escenario tiene que estar en una
+          esquina, porque el firmware valida destinos contra 0..ancho y 0..alto. Se
+          mide con cinta desde la esquina elegida. origin_window_s, origin_jump_mm y
+          origin_resync_s ajustan el anclaje (ver _anchorOrigin).
+        - Detector: los parámetros del umbral adaptativo están pensados para
+          marcadores de unas decenas de píxeles a resolución completa, con refinado
+          subpíxel de esquinas. errorCorrectionRate está en 0.9; una prueba anterior
+          indicaba que 1.0 recuperaba marcadores de unos 40 px que 0.9 descartaba, así
+          que su valor queda para decidir con una prueba de detección. minMarkerSidePx
+          descarta manchas chicas que salen con un ID válido: un fantasma con el ID de
+          un robot inventaría poses.
 
         Parámetros:
-        - configuration (dict): Configuración del sistema de visión.
-            Claves requeridas:
-                'path_cameraMatrix', 'path_distance', 'mmPixel',
-                'frame_processing_interval', 'marker_size_mm'
+        - configuration (dict): sección 'vision_system' del JSON.
         """
         if self.simMode:
             self.configSimVision(configuration)
@@ -1369,34 +1331,23 @@ class Base(object):
         self.cameraMatriz = np.loadtxt(configuration['path_cameraMatrix'], dtype=float)
         self.distance = np.loadtxt(configuration['path_distance'], dtype=float)
 
-        # Ángulo desde las ARISTAS del marker en vez del rvec de solvePnP.
-        # IPPE_SQUARE tiene dos soluciones casi empatadas con cámara cenital y
-        # marker plano (ambigüedad de flip); el desempate parpadea y eso explica
-        # la σ=3.8° medida el 2026-07-27 con el robot QUIETO (el jitter de
-        # esquinas solo daría ~0.5°). La dirección de la arista superior es el
-        # mismo ángulo, sin pasar por PnP. Apagable por config para A/B en lab.
         self.angleFromCorners = bool(configuration.get('angle_from_corners', True))
-        # Mediana-de-3 por marker: mata misreads de UN frame (saltos de ~500mm
-        # vistos hoy) antes de que lleguen a robots y logs. Con cambio real
-        # sostenido converge sola en 2 frames — sin contadores ni resync.
-        self._poseHist = {}   # id → [(t, x, y, ang), ...] máx 3, ventana 0.5s
+        self._poseHist = {}
         h, w = self.cameraResolution
 
-        # La calibración se hizo a 1920x1080. Escalar la matriz si la resolución cambió.
-        calib_w, calib_h = 1920, 1080
+        calib_w, calib_h = CALIBRATION_RESOLUTION
         sx, sy = w / calib_w, h / calib_h
         if sx != 1.0 or sy != 1.0:
             self.cameraMatriz = self.cameraMatriz.copy()
-            self.cameraMatriz[0, 0] *= sx  # fx
-            self.cameraMatriz[1, 1] *= sy  # fy
-            self.cameraMatriz[0, 2] *= sx  # cx
-            self.cameraMatriz[1, 2] *= sy  # cy
+            self.cameraMatriz[0, 0] *= sx
+            self.cameraMatriz[1, 1] *= sy
+            self.cameraMatriz[0, 2] *= sx
+            self.cameraMatriz[1, 2] *= sy
             print(f'  Matriz de cámara escalada {calib_w}x{calib_h} → {w}x{h}')
 
         self.newCameraMatriz, self.roi = cv2.getOptimalNewCameraMatrix(
             self.cameraMatriz, self.distance, (w, h), 1, (w, h)
         )
-        # Pre-computar mapas de corrección — remap es 3-5x más rápido que undistort
         self.map1, self.map2 = cv2.initUndistortRectifyMap(
             self.cameraMatriz, self.distance, None, self.newCameraMatriz, (w, h), cv2.CV_16SC2
         )
@@ -1405,64 +1356,32 @@ class Base(object):
         self.mmPixel = numerator / denominator
         self.processInterval = configuration['frame_processing_interval']
 
-        # Tamaño físico del marker en mm (recomendado: 80mm+ a 2.5m de distancia)
         self.markerSizeMm = float(configuration['marker_size_mm'])
         self.originXmm = float(configuration.get('origin_x_mm', 0))
         self.originYmm = float(configuration.get('origin_y_mm', 0))
-        # ID del marker fijo de referencia que ancla el origen del escenario.
-        # Si está presente en el frame, el sistema lo usa como (0,0) automáticamente.
         ref = configuration.get('reference_marker_id', '')
         self.referenceMarkerId = str(ref) if ref != '' else None
-        # Anclaje del origen — ver _anchorOrigin. La ventana promedia el temblor
-        # de profundidad del marker de referencia; el salto es la cota de lo que
-        # se acepta como lectura del MISMO marker quieto (medido: σ≈39mm sobre el
-        # eje del arrastre, p95 de salto entre cuadros 90mm); el resync es cuánto
-        # tiene que sostenerse una desviación para creer que lo movieron.
-        # Dónde cae el marker de referencia DENTRO del sistema de coordenadas que
-        # se publica. Con [0,0] el marker es el origen, que es como estuvo
-        # siempre. Existe porque las dos cosas son independientes y conviene
-        # separarlas: ópticamente el marker quiere estar cerca del centro del
-        # cuadro (el arrastre del origen crece con la distancia al eje óptico,
-        # ver _anchorOrigin), pero el (0,0) del escenario quiere estar en una
-        # esquina, porque el firmware y la Base validan destinos, slots de
-        # formación y saltos de dispersión contra 0..arenaWidth / 0..arenaHeight.
-        # Se mide una vez con cinta desde la esquina que se llame (0,0).
         off = configuration.get('origin_offset_mm', [0, 0])
         self.originOffsetX, self.originOffsetY = float(off[0]), float(off[1])
         self.originWindowS = float(configuration.get('origin_window_s', 5.0))
         self.originJumpMm = float(configuration.get('origin_jump_mm', 60.0))
         self.originResyncS = float(configuration.get('origin_resync_s', 5.0))
 
-        # Radio visual para el resultsFrame (proporcional al tamaño del marker en px)
         self.bigCircleRadius = max(6, int((self.markerSizeMm / self.mmPixel) * 0.5))
 
-        # Inicializar detector ArUco
-        # DICT_4X4_50: markers 4x4 bits, 50 IDs disponibles — robusto y compacto
         arucoDict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
         arucoParams = cv2.aruco.DetectorParameters()
 
-        # A 2.5m de altura los markers de 80mm miden ~47px a resolución completa.
-        # WinSize: ventana adaptativa relativa al tamaño del marker — mín 3, máx ~marker/2
         arucoParams.adaptiveThreshWinSizeMin = 3
-        arucoParams.adaptiveThreshWinSizeMax = 23    # ~marker/2; antes era 53 (para media-res)
+        arucoParams.adaptiveThreshWinSizeMax = 23
         arucoParams.adaptiveThreshWinSizeStep = 4
-        arucoParams.adaptiveThreshConstant = 7       # default; con full-res hay más señal
-        arucoParams.minMarkerPerimeterRate = 0.02    # 47px perím. / 1280px ancho ≈ 0.037 — margen
+        arucoParams.adaptiveThreshConstant = 7
+        arucoParams.minMarkerPerimeterRate = 0.02
         arucoParams.maxMarkerPerimeterRate = 4.0
         arucoParams.polygonalApproxAccuracyRate = 0.05
         arucoParams.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
-        # 1.0 = usar TODA la capacidad de corrección del diccionario. Con los
-        # markers de 90mm los robots miden ~40px (10% menos que con los de
-        # 100mm) y a ese tamaño 0.9 los descartaba: medido 2026-07-28, con 0.9
-        # solo aparecía el marker fijo del piso; con 1.0 aparecen los tres.
-        # Ablación: es el ÚNICO parámetro que los recupera (winSizeMax=53 trae
-        # uno solo; pixelPerCell=4 rompe la detección entera).
         arucoParams.errorCorrectionRate = 0.9
         arucoParams.perspectiveRemovePixelPerCell = 8
-        # Guarda contra falsos positivos: al relajar la detección aparecieron
-        # blobs de ~3px con ID válido. Un fantasma con el ID de un robot sería
-        # catastrófico (poses inventadas), así que se descarta por tamaño
-        # aparente — los markers reales miden 35-40px a esta altura.
         self.minMarkerSidePx = 15.0
 
         self.arucoDetector = cv2.aruco.ArucoDetector(arucoDict, arucoParams)
@@ -1470,15 +1389,17 @@ class Base(object):
 
 
     def configSimVision(self, configuration):
-        """
-        Configuración de visión en modo simulación: sin cámara física ni
-        calibración — las poses llegan por UDP desde el supervisor de Webots
-        (base_camera.py en modo solo-cámara). El frame se sintetiza en
-        SimVision.read() para que video/cobertura/debug sigan funcionando.
+        """Configura la visión del modo simulación: sin cámara ni calibración.
+
+        Las poses llegan por UDP del supervisor de Webots y el cuadro lo dibuja
+        SimVision.read, para que el video, la cobertura y la depuración sigan
+        funcionando. La escala del cuadro es mm_per_px sobre la arena de 'scenario'
+        (con sus presets): en simulación el recorte de la cámara es la arena entera.
 
         Parámetros:
-        - configuration (dict): sección 'vision_system' del JSON (se reusan
-          frame_processing_interval y debug_resolution; el resto se ignora).
+        - configuration (dict): sección 'vision_system' del JSON; se usan
+          frame_processing_interval, marker_size_mm, debug_resolution y
+          reference_marker_id.
         """
         sc = self.simConfig
         self.processInterval = configuration['frame_processing_interval']
@@ -1487,11 +1408,6 @@ class Base(object):
         ref = configuration.get('reference_marker_id', '')
         self.referenceMarkerId = str(ref) if ref != '' else None
 
-        # Escala del frame sintético: mm por píxel sobre el área de la arena.
-        # La arena sale de 'scenario' (con presets por cantidad de robots), no de
-        # 'simulation': acá se leía sc.get('arena_mm'), que no existe en esa
-        # sección, así que caía siempre al default y los presets se ignoraban.
-        # En sim el FOV sí cubre la arena entera — el frame se sintetiza de ella.
         self.mmPixel = float(sc.get('mm_per_px', 2.0))
         arenaW, arenaH = self.arenaMm()
         self.cameraResolution = (int(arenaH / self.mmPixel), int(arenaW / self.mmPixel))
@@ -1505,11 +1421,29 @@ class Base(object):
 
 
     def setCamera(self, configuration):
-        """
-        Inicializa la captura de video desde la cámara.
+        """Abre la cámara y le fija formato, ritmo y óptica.
+
+        Si el JSON no dice qué cámara, prueba los primeros MAX_CAMERA_INDEX índices.
+        Los ajustes, todos medidos con la C920:
+        - Buffer de CAMERA_BUFFER_FRAMES: con uno solo el driver tiraba el cuadro que
+          llegaba mientras se decodificaba el anterior y caía a la mitad de fps; más
+          grande acumularía cuadros viejos.
+        - MJPEG: sin él V4L2 usa YUYV y no llega a 1080p a 30 fps por USB.
+        - CAMERA_FPS: el período de la cámara queda justo arriba del intervalo de
+          procesamiento, así se procesa cada cuadro que llega sin decodificar de más.
+        - Óptica FIJA, porque los automáticos de la C920 arruinan el ArUco y se pierden
+          al desconectar el USB: foco manual al infinito (el autofoco desenfocaba);
+          exposición manual (camera_controls.exposure), alta para darle margen al
+          umbral adaptativo pero sin saturar; balance de blancos manual, para que no
+          corra el punto de corte. Se avisa si el autofoco no quedó apagado, porque
+          V4L2 ignora en silencio los ajustes que el driver no soporta.
+        - Descarta CAMERA_WARMUP_FRAMES cuadros de arranque y VUELVE a fijar la
+          exposición, porque el driver la pisa al empezar a transmitir. Después mide el
+          blanco (percentil WHITE_PERCENTILE) y avisa si queda por debajo de
+          UNDEREXPOSED_WHITE.
 
         Parámetros:
-        - configuration (dict): Configuración de la cámara.
+        - configuration (dict): sección 'vision_system' del JSON.
         """
         system = platform.system()
         if system == 'Linux':
@@ -1525,7 +1459,7 @@ class Base(object):
 
         if camera_index is None:
             print(f'Detectando cámara en {system}...')
-            for i in range(5):
+            for i in range(MAX_CAMERA_INDEX):
                 test_cam = cv2.VideoCapture(i, backend)
                 if test_cam.isOpened():
                     camera_index = i
@@ -1546,42 +1480,18 @@ class Base(object):
         width, height = map(int, configuration['camera_resolution'].split('x'))
         self.cameraResolution = (height, width)
 
-        # Buffer de 2 y no de 1: decodificar el MJPEG cuesta ~20ms y con un solo
-        # buffer el driver no tenía dónde poner el cuadro que llegaba mientras
-        # tanto, así que lo tiraba. Medido 2026-08-05 en bucle apretado: con
-        # buffer=1 read() da 62.7ms (15.9 FPS), con buffer=2 da 32.3ms (30.9).
-        # Sigue siendo chico a propósito, para no acumular cuadros viejos.
-        self.camera.set(cv2.CAP_PROP_BUFFERSIZE, 2)
-        # MJPEG permite 1080p @ 30 FPS por USB; sin esto V4L2 usa YUYV (~5 FPS)
+        self.camera.set(cv2.CAP_PROP_BUFFERSIZE, CAMERA_BUFFER_FRAMES)
         self.camera.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc('M', 'J', 'P', 'G'))
         self.camera.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         self.camera.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-        # 20 y no 30: el lazo solo procesa un cuadro cada frame_processing_interval,
-        # así que a 30 FPS se decodificaban 30 por segundo para usar 15 y tirar el
-        # resto. A 20 el período de la cámara (50ms) queda justo arriba de la
-        # compuerta (45ms) y se procesa CADA cuadro que llega. La C920 soporta
-        # 20.000 fps exactos a 1280x720 MJPG.
-        self.camera.set(cv2.CAP_PROP_FPS, 20)
-        # Óptica FIJA. Los tres automáticos de la C920 sabotean el ArUco y
-        # ninguno sobrevive a desconectar el USB, así que se fijan en cada
-        # arranque (medido 2026-07-28 con markers de bajo contraste):
-        #  - autofocus: cazaba y desenfocaba → nitidez 88 (borroso). Con foco
-        #    fijo al infinito da 100; a partir de focus=30 se derrumba a 48 y
-        #    en 40 ya no detecta nada. Es el ajuste que más pesa.
-        #  - exposición: en 77 el blanco marcaba 151/255 y el umbral adaptativo
-        #    quedaba sin margen; en 250 el blanco llega a 205 sin saturar.
-        #    Subirla más es un espejismo: en 600 el 89% de la imagen revienta.
-        #  - balance de blancos: si deriva, cambia el punto de corte del umbral.
+        self.camera.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
         cam = configuration.get('camera_controls', {})
         self.camera.set(cv2.CAP_PROP_AUTOFOCUS, 0)
         self.camera.set(cv2.CAP_PROP_FOCUS, float(cam.get('focus', 0)))
-        self.camera.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1)   # 1 = manual en V4L2
+        self.camera.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1)
         self.camera.set(cv2.CAP_PROP_EXPOSURE, float(cam.get('exposure', 250)))
         self.camera.set(cv2.CAP_PROP_AUTO_WB, 0)
 
-        # Verificar que pegaron: V4L2 acepta el set() y lo ignora en silencio si
-        # el driver no soporta el control, y un foco que no pegó se paga en
-        # detecciones perdidas, no en un error.
         af = self.camera.get(cv2.CAP_PROP_AUTOFOCUS)
         if af not in (0, 0.0, -1):
             print(f'⚠ el autofocus NO quedó apagado (={af}) — si ves markers '
@@ -1593,38 +1503,29 @@ class Base(object):
         actual_w   = int(self.camera.get(cv2.CAP_PROP_FRAME_WIDTH))
         actual_h   = int(self.camera.get(cv2.CAP_PROP_FRAME_HEIGHT))
         print(f'✓ Cámara: {actual_w}x{actual_h} @ {actual_fps:.0f} FPS')
-        # Ritmo con el que se declara el .avi: es el de la cámara, no el de la
-        # compuerta de procesamiento. Ver videoWriter.
         self.captureFps = actual_fps if actual_fps and actual_fps > 1 else None
 
-        # Drena frames iniciales corruptos (MJPEG tarda ~30 frames en estabilizarse)
         print('  Calentando cámara...', end='', flush=True)
-        for _ in range(30):
+        for _ in range(CAMERA_WARMUP_FRAMES):
             self.camera.read()
         print(' listo')
 
-        # RE-APLICAR la exposición: al arrancar el streaming el driver la pisa
-        # (medido 2026-07-28: se fijaba en 250 y tras 30 frames quedaba en 38,
-        # con el blanco del papel en 106/255). Todas las sesiones anteriores
-        # corrieron subexpuestas por esto, y como el contraste bajo también baja
-        # la varianza del Laplaciano, parecía además un problema de foco.
-        # Re-aplicarla acá deja el blanco en ~200 y la nitidez en ~194.
         self.camera.set(cv2.CAP_PROP_EXPOSURE, float(cam.get('exposure', 250)))
-        for _ in range(10):
+        for _ in range(CAMERA_REWARM_FRAMES):
             self.camera.read()
         ok, chk = self.camera.read()
         if ok:
             gray = cv2.cvtColor(chk, cv2.COLOR_BGR2GRAY)
-            white = float(np.percentile(gray, 95))
+            white = float(np.percentile(gray, WHITE_PERCENTILE))
             print(f'  Exposición: blanco={white:.0f}/255 '
                   f'nitidez={cv2.Laplacian(gray, cv2.CV_64F).var():.0f}')
-            if white < 150:
+            if white < UNDEREXPOSED_WHITE:
                 print('  ⚠ imagen SUBEXPUESTA — el umbral adaptativo de ArUco '
                       'pierde margen; subí camera_controls.exposure en el JSON')
 
         if not self.camera.isOpened():
             print(f'Error: No se pudo abrir la cámara {camera_index}.')
-            for i in range(5):
+            for i in range(MAX_CAMERA_INDEX):
                 test = cv2.VideoCapture(i, backend)
                 if test.isOpened():
                     print(f'  - /dev/video{i} (índice {i})')
