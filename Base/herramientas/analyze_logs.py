@@ -1474,7 +1474,7 @@ EKF_MAX_SPEED_MMS = 130.0
 # por marker). Se suma al margen para no confundir jitter con salto.
 EKF_JITTER_MM = 30.0
 # Horizonte a ciegas del firmware: `requestTimeout` 1.5 s (utils.h:306) por cada
-# uno de los `BLIND_NAV_MAX_STEPS` = 8 pasos (AttaBot.ino:304).
+# uno de los `blindNavMaxSteps` = 8 pasos (AttaBot.ino).
 BLIND_STEP_S = 1.5
 BLIND_MAX_STEPS = 8
 # Hueco de cámara a partir del cual vale la pena mirar el reenganche.

@@ -124,7 +124,7 @@ inline float DegToArc(float degrees) {
 // Muestreo y velocidad
 const unsigned int samplingTime = 10;
 const float samplingTimeS = samplingTime * 0.001;
-const unsigned int SteadyStateTime = 800;
+const unsigned int steadyStateTime = 800;
 const float distanceOffset = 1 * millimetersPerPulse;
 const float baseSpeed = millimetersPerPulse / samplingTimeS;
 const float maxSpeed = baseSpeed * 5;
@@ -276,15 +276,15 @@ enum possibleDirections { TURN_POS = 0, MOVE_FORWARD, TURN_NEG };
 // límite —o sea, discutibles—; con 60mm cae al 1.19% y sigue atrapando los
 // saltos gruesos. Sobre-rechazar cuesta 50ms en el camino de POSE (llega otra
 // enseguida) pero 1.5s en el de REQUEST_POSITION, que espera el timeout.
-const float plausible_speed_mms = 160.0;   // mm/s — maxSpeed + 30%
-const float plausible_turn_dps  = 200.0;   // °/s  — giro en el sitio + 40%
-const float pose_jitter_mm      = 60.0;
-const float pose_jitter_deg     = 30.0;
+const float plausibleSpeedMms = 160.0;   // mm/s — maxSpeed + 30%
+const float plausibleTurnDps  = 200.0;   // °/s  — giro en el sitio + 40%
+const float poseJitterMm      = 60.0;
+const float poseJitterDeg     = 30.0;
 // Si lo imposible persiste mas de esto, el que esta mal es el modelo interno
 // (robot movido a mano, cambio de origen) y hay que re-sincronizar. Va por
 // TIEMPO y no por cantidad de rechazos: a 20Hz, tres rechazos son 150ms y la
 // camara ni alcanza a recuperarse.
-const unsigned long max_pose_reject_ms = 1000;
+const unsigned long maxPoseRejectMs = 1000;
 unsigned long poseRejectSinceMs = 0;
 unsigned long lastPoseAcceptMs = 0;
 
@@ -346,10 +346,10 @@ unsigned long lastLeaderCast = 0;
 
 // Ventana móvil sobre la pose que difunde el líder, para no propagar el ruido
 // de la cámara al goal de los seguidores. La usa SmoothLeaderPose().
-const int   LEADER_SMOOTH_N     = 4;
-const float LEADER_SMOOTH_RESET = 100.0f;
-float leaderSmX[LEADER_SMOOTH_N], leaderSmY[LEADER_SMOOTH_N];
-float leaderSmS[LEADER_SMOOTH_N], leaderSmC[LEADER_SMOOTH_N];
+const int   leaderSmoothN     = 4;
+const float leaderSmoothResetMm = 100.0f;
+float leaderSmX[leaderSmoothN], leaderSmY[leaderSmoothN];
+float leaderSmS[leaderSmoothN], leaderSmC[leaderSmoothN];
 int   leaderSmCount = 0, leaderSmIdx = 0;
 
 // Estado de los tres subsistemas de enjambre. Mientras la cámara conteste, la
@@ -361,9 +361,9 @@ SearchState search;
 
 // SEARCH_OBJECT: PWM de aproximación lenta, umbral de readProximity() a partir
 // del cual el objeto está al alcance, y tope de la fase de acercamiento.
-const int SEARCH_CREEP_PWM = 70;
-const uint8_t SEARCH_PROX_NEAR = 180;
-const unsigned long SEARCH_APPROACH_TIMEOUT = 6000;
+const int searchCreepPwm = 70;
+const uint8_t searchProxNear = 180;
+const unsigned long searchApproachTimeoutMs = 6000;
 // Maniobra con la que la busqueda se aleja de un candidato descartado: giro a un
 // lado al azar, avance corto, y una patrulla RANDOM_WALK de este largo.
 const int searchEvadeTurnDeg = 60;
@@ -382,19 +382,19 @@ const unsigned long searchPatrolDurationMs = 600000;
 // (ruido puro), 16x/50ms da C≈760 y 64x/100ms da C≈6200 sobre 65535 — ~1% de
 // precision en las razones entre canales y todavia 10x de margen antes de
 // saturar. El sensor resulto lineal en la exposicion a un 3%.
-const uint8_t COLOR_GAIN_DEFAULT = 64;
-const uint16_t COLOR_INTEGRATION_MS_DEFAULT = 100;
+const uint8_t colorGainDefault = 64;
+const uint16_t colorIntegrationMsDefault = 100;
 // El tope de integracion no es el del chip (~709ms) sino el que HandleColorRead
 // puede esperar sin dejar de atender la red.
-const uint16_t COLOR_INTEGRATION_MS_MAX = 200;
+const uint16_t colorIntegrationMsMax = 200;
 const uint16_t colorIntegrationMsMin = 3;
 // ReadColorRaw consulta cada colorReadPollMs y se rinde tras dos integraciones
 // mas un margen.
 const unsigned long colorReadPollMs = 5;
 const unsigned long colorReadTimeoutFactor = 2UL;
 const unsigned long colorReadTimeoutMarginMs = 100UL;
-uint8_t colorGain = COLOR_GAIN_DEFAULT;
-uint16_t colorIntegrationMs = COLOR_INTEGRATION_MS_DEFAULT;
+uint8_t colorGain = colorGainDefault;
+uint16_t colorIntegrationMs = colorIntegrationMsDefault;
 
 // Balance de blancos del canal de color, POR ROBOT (COLOR_WB, persistido en
 // NVS). Cada canal se divide por lo que ESE sensor lee sobre el patron neutro
@@ -420,10 +420,10 @@ uint16_t colorWbR = 0, colorWbG = 0, colorWbB = 0;
 // que este numero pasa a ser margen limpio sobre el fondo. Se ajusta en vivo
 // con COLOR_K (persistido en NVS): el 1.5 original se eligio sin datos, y el
 // 2026-09-28 el azul real de Atta_1 dio B/G 1.43-1.53 a distancia de lectura.
-const float COLOR_MATCH_K_DEFAULT = 1.5f;
+const float colorMatchKDefault = 1.5f;
 // Por debajo de esta luz total (canal C) la proporcion entre canales es ruido.
 const uint16_t colorMinClear = 10;
-float colorMatchK = COLOR_MATCH_K_DEFAULT;
+float colorMatchK = colorMatchKDefault;
 
 ObstacleState obstacles;
 MovementMetrics movement;
@@ -449,8 +449,8 @@ const unsigned long ekfReportInterval = 500;
 // pasarse cualquiera de los dos el robot se detiene y avisa, que es lo honesto;
 // lo que no puede pasar es lo de antes, quedarse quieto al primer timeout.
 int blindNavSteps = 0;
-const int BLIND_NAV_MAX_STEPS = 8;
-const float BLIND_NAV_MAX_SIGMA = 250.0f;
+const int blindNavMaxSteps = 8;
+const float blindNavMaxSigma = 250.0f;
 
 // Variables de control de movimiento
 unsigned long currentMillis = millis();
@@ -561,7 +561,7 @@ Preferences preferences;
 // Setup y configuración
 void SetupFrontSensor();
 void WiFiStatus();
-void updateMillimetersPerPulse();
+void UpdateMillimetersPerPulse();
 void InitializePPR();
 void SavePPR(float newPPR);
 void InitializePID();
@@ -626,7 +626,7 @@ void SearchEvadeAndResume();
 
 // Barre el bus I2C y lista lo que responde. Diagnostico de banco: si la IMU o
 // el APDS9960 no arrancan, esto dice si el problema es el cable o la libreria.
-void i2cScan() {
+void I2CScan() {
 	Serial.println("\n=== I2C SCAN ===");
 	int found = 0;
 	for (byte addr = 1; addr < 127; addr++) {
@@ -722,7 +722,7 @@ void InitializePPR() {
 		DebugSerialPrintf("PPR cargado desde memoria: %.2f\n", pulsesPerRev);
 	}
 
-	updateMillimetersPerPulse();
+	UpdateMillimetersPerPulse();
 
 	yawScale = preferences.getFloat("yaw_scale", 1.0f);
 	DebugSerialPrintf("Yaw scale: %.4f\n", yawScale);
@@ -733,7 +733,7 @@ void InitializePPR() {
 	colorWbR = preferences.getUShort("cwb_r", 0);
 	colorWbG = preferences.getUShort("cwb_g", 0);
 	colorWbB = preferences.getUShort("cwb_b", 0);
-	colorMatchK = preferences.getFloat("color_k", COLOR_MATCH_K_DEFAULT);
+	colorMatchK = preferences.getFloat("color_k", colorMatchKDefault);
 	DebugSerialPrintf("Umbral de color k: %.2f\n", colorMatchK);
 	DebugSerialPrintf("Balance de blancos del color: %u/%u/%u%s\n", colorWbR,
 	                  colorWbG, colorWbB,
@@ -826,7 +826,7 @@ void SaveIMUBias(biasStore* store) {
 
 // Recalcula la constante de conversion pulso->mm. Hay que llamarla despues de
 // cambiar el PPR o la circunferencia de rueda.
-void updateMillimetersPerPulse() {
+void UpdateMillimetersPerPulse() {
 	millimetersPerPulse = wheelCircumference / pulsesPerRev;
 }
 
@@ -897,7 +897,7 @@ void setup() {
 	DebugSerialPrintln("[4] Inicializando I2C...");
 	Wire.begin();
 	Wire.setClock(400000);
-	i2cScan();
+	I2CScan();
 	DebugSerialPrintln("[4] I2C OK");
 
 	// IMPORTANTE: setHostname DEBE estar ANTES de WiFi.begin()

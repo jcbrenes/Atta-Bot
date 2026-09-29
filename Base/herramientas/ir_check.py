@@ -71,7 +71,7 @@ NORM_RE = re.compile(r'norm=([\d.]+)/([\d.]+)/([\d.]+)')
 # Por serie es la única fuente: sin WiFi el robot no refresca el Prox de GET_STATUS.
 COLOR_PROX_RE = re.compile(r'prox=(\d+)')
 
-# Proximidad a la que el firmware se detiene a leer color (SEARCH_PROX_NEAR en
+# Proximidad a la que el firmware se detiene a leer color (searchProxNear en
 # AttaBot.ino). Calibrar a otra distancia mide una lectura que el robot nunca va
 # a tomar, así que el modo --color guía hasta este valor antes de muestrear.
 SEARCH_PROX_NEAR = 180

@@ -103,13 +103,13 @@ float SafeRingSlotAngle(float lx, float ly, int idx, int n, float nominalR,
 }
 
 //******************************************************************************
-// Suaviza la pose del lider con una ventana movil de LEADER_SMOOTH_N lecturas.
+// Suaviza la pose del lider con una ventana movil de leaderSmoothN lecturas.
 //
 // La camara le mete ruido a la pose del lider (sigma de unos 10 mm y 4 grados
 // con el robot quieto), y sin suavizar se propagaba tal cual al goal de cada
 // seguidor. El angulo se promedia por seno y coseno para no romperse en el
 // salto de 360 a 0. Si el lider se movio de verdad, con un salto mayor a
-// LEADER_SMOOTH_RESET, la ventana se reinicia: el suavizado no agrega retardo
+// leaderSmoothResetMm, la ventana se reinicia: el suavizado no agrega retardo
 // justo cuando hay que seguirlo.
 //
 // @param xIn Posicion x recibida del lider, en mm.
@@ -129,7 +129,7 @@ void SmoothLeaderPose(float xIn, float yIn, float angIn,
 		}
 		ax /= leaderSmCount;
 		ay /= leaderSmCount;
-		if (CalculateDistance(xIn, yIn, ax, ay) > LEADER_SMOOTH_RESET) {
+		if (CalculateDistance(xIn, yIn, ax, ay) > leaderSmoothResetMm) {
 			leaderSmCount = 0;
 			leaderSmIdx = 0;
 		}
@@ -139,8 +139,8 @@ void SmoothLeaderPose(float xIn, float yIn, float angIn,
 	leaderSmY[leaderSmIdx] = yIn;
 	leaderSmS[leaderSmIdx] = sin(rad);
 	leaderSmC[leaderSmIdx] = cos(rad);
-	leaderSmIdx = (leaderSmIdx + 1) % LEADER_SMOOTH_N;
-	if (leaderSmCount < LEADER_SMOOTH_N) {
+	leaderSmIdx = (leaderSmIdx + 1) % leaderSmoothN;
+	if (leaderSmCount < leaderSmoothN) {
 		leaderSmCount++;
 	}
 

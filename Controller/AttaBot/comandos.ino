@@ -209,8 +209,8 @@ bool AcceptCameraPose(float newX, float newY, float newAngle) {
 
 	if (lastPoseAcceptMs != 0 && (robotPose.x != 0 || robotPose.y != 0)) {
 		float dtS = (nowMs - lastPoseAcceptMs) * 0.001f;
-		float maxDist = plausible_speed_mms * dtS + pose_jitter_mm;
-		float maxTurn = plausible_turn_dps * dtS + pose_jitter_deg;
+		float maxDist = plausibleSpeedMms * dtS + poseJitterMm;
+		float maxTurn = plausibleTurnDps * dtS + poseJitterDeg;
 
 		float deltaX = newX - robotPose.x;
 		float deltaY = newY - robotPose.y;
@@ -220,7 +220,7 @@ bool AcceptCameraPose(float newX, float newY, float newAngle) {
 		if (distanceJump > maxDist || fabs(angleDiff) > maxTurn) {
 			if (poseRejectSinceMs == 0) poseRejectSinceMs = nowMs;
 
-			if (nowMs - poseRejectSinceMs < max_pose_reject_ms) {
+			if (nowMs - poseRejectSinceMs < maxPoseRejectMs) {
 				char buffer[170];
 				snprintf(buffer, sizeof(buffer),
 				         "WARNING: pose imposible. %.0fmm y %.0f° en %.2fs (tope "
@@ -308,7 +308,7 @@ void HandleSetPPR(const std::array<String, 6> &arguments) {
 
 	if (newPPR > 100 && newPPR < 5000) {
 		pulsesPerRev = newPPR;
-		updateMillimetersPerPulse();
+		UpdateMillimetersPerPulse();
 
 		char buffer[100];
 		if (permanent) {
@@ -1025,7 +1025,7 @@ void HandleColorRead(const std::array<String, 6> &arguments) {
   //
   // El patron es el obstaculo beige de la arena. Hay que medirlo A LA MISMA
   // DISTANCIA a la que el robot lee de verdad (readProximity() >=
-  // SEARCH_PROX_NEAR) y con la luz de la arena: lo que se guarda es la respuesta
+  // searchProxNear) y con la luz de la arena: lo que se guarda es la respuesta
   // conjunta del sensor Y de la iluminacion, y eso solo vale si las condiciones
   // son las de la prueba.
 void HandleColorWhiteBalance(const std::array<String, 6> &arguments) {

@@ -197,7 +197,7 @@ float DesiredSpeed(float distance, float wheelDistance) {
 // Detecta si el robot quedo trabado: ruedas quietas despues de haberse movido.
 //
 // Mientras alguna rueda gire reinicia el reloj de quietud; si las dos llevan
-// SteadyStateTime detenidas y el tramo ya habia avanzado algo, el movimiento se
+// steadyStateTime detenidas y el tramo ya habia avanzado algo, el movimiento se
 // da por terminado.
 //
 // @param currentLeftSpeed Velocidad medida de la rueda izquierda, en mm/s.
@@ -216,7 +216,7 @@ bool IsStationary(float currentLeftSpeed, float currentRightSpeed,
 	if (!speedsAtZero) {
 		movement.steadyStatePreviousMillis = millis();
 	} else if ((millis() - movement.steadyStatePreviousMillis >=
-	            SteadyStateTime) &&
+	            steadyStateTime) &&
 	           wheelsHaveMoved) {
 		return true;
 	}
@@ -235,7 +235,7 @@ bool IsStationary(float currentLeftSpeed, float currentRightSpeed,
 // @param rightDistance Distancia que tiene que recorrer la rueda derecha, en mm.
 //
 // @return true cuando las dos ruedas llegaron o cuando el robot lleva
-//         SteadyStateTime sin moverse (salida por atasco).
+//         steadyStateTime sin moverse (salida por atasco).
 //******************************************************************************
 bool MoveDistanceByWheel(float leftDistance, float rightDistance) {
 	currentMillis = millis();

@@ -80,7 +80,7 @@ void SetColorExposure(uint8_t gain, uint16_t ms) {
 		break;
 	}
 	colorGain = gain;
-	colorIntegrationMs = constrain(ms, colorIntegrationMsMin, COLOR_INTEGRATION_MS_MAX);
+	colorIntegrationMs = constrain(ms, colorIntegrationMsMin, colorIntegrationMsMax);
 	frontSensor.setADCGain(g);
 	frontSensor.setADCIntegrationTime(colorIntegrationMs);
 }

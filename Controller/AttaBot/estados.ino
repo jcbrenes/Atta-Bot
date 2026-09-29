@@ -356,8 +356,8 @@ void StateIdentifyObstacle() {
 //
 // Sin IP de Base aborta. Si la respuesta no llega a tiempo sigue con la pose del
 // EKF (BLIND_NAV) mientras el filtro este sano, no se hayan agotado
-// BLIND_NAV_MAX_STEPS pasos a ciegas y su incertidumbre este bajo
-// BLIND_NAV_MAX_SIGMA: perder de vista el marcador un rato no puede dejar al
+// blindNavMaxSteps pasos a ciegas y su incertidumbre este bajo
+// blindNavMaxSigma: perder de vista el marcador un rato no puede dejar al
 // robot plantado el resto de la prueba. En ese caso encadena lo mismo que
 // HandlePositionResponse cuando si llega la pose: recalcula el slot, da el paso
 // de navegacion y pasa a consumir la cola. Agotado el respaldo, se detiene y le
@@ -385,8 +385,8 @@ void StateRequestPosition() {
 		congregation.CompleteRequest();
 
 		if (ekf.initialized && ekf.IsHealthy() &&
-		    blindNavSteps < BLIND_NAV_MAX_STEPS &&
-		    ekf.PosSigma() < BLIND_NAV_MAX_SIGMA) {
+		    blindNavSteps < blindNavMaxSteps &&
+		    ekf.PosSigma() < blindNavMaxSigma) {
 			blindNavSteps++;
 			robotPose.x = ekf.x;
 			robotPose.y = ekf.y;
@@ -396,12 +396,12 @@ void StateRequestPosition() {
 			char buffer[110];
 			snprintf(buffer, sizeof(buffer),
 			         "BLIND_NAV|%d|%d|%.0f|%.0f|%.0f|%.0f", blindNavSteps,
-			         BLIND_NAV_MAX_STEPS, robotPose.x, robotPose.y, robotPose.angle,
+			         blindNavMaxSteps, robotPose.x, robotPose.y, robotPose.angle,
 			         ekf.PosSigma());
 			SendMessage(robots["Base"], buffer);
 			MessageDebugf("DEBUG: -1, ID: %s, Timeout de cámara — navegando con EKF "
 			              "(%d/%d, σ=%.0fmm)",
-			              robotID.c_str(), blindNavSteps, BLIND_NAV_MAX_STEPS,
+			              robotID.c_str(), blindNavSteps, blindNavMaxSteps,
 			              ekf.PosSigma());
 
 			if (congregation.hasGlobalTarget && !congregation.isLeader) {
@@ -425,7 +425,7 @@ void StateRequestPosition() {
 		         "WARNING: nav detenida sin pose. EKF %s, pasos a ciegas %d/%d, "
 		         "σ=%.0fmm",
 		         (ekf.initialized && ekf.IsHealthy()) ? "sano" : "no disponible",
-		         blindNavSteps, BLIND_NAV_MAX_STEPS,
+		         blindNavSteps, blindNavMaxSteps,
 		         ekf.initialized ? ekf.PosSigma() : 0.0f);
 		SendMessage(robots["Base"], buffer);
 		MessageDebugf("DEBUG: -1, ID: %s, %s", robotID.c_str(), buffer);
@@ -486,7 +486,7 @@ void StateActiveEvasion() {
 		intContext.Clear();
 		obstacles.Clear();
 		search.approachStart = millis();
-		ConfigureHBridge(SEARCH_CREEP_PWM, SEARCH_CREEP_PWM);
+		ConfigureHBridge(searchCreepPwm, searchCreepPwm);
 		MessageDebugf("DEBUG: -1, ID: %s, SEARCH: candidato central — aproximando",
 		              robotID.c_str());
 		state = SEARCH_APPROACH;
@@ -695,12 +695,12 @@ void StateResumeAfterEvasion() {
 //******************************************************************************
 // Se acerca despacio al candidato de la busqueda y le lee el color.
 //
-// Avanza con SEARCH_CREEP_PWM (ya puesto al entrar al estado) hasta que la
-// proximidad llega a SEARCH_PROX_NEAR, unos pocos cm, que es donde la lectura de
+// Avanza con searchCreepPwm (ya puesto al entrar al estado) hasta que la
+// proximidad llega a searchProxNear, unos pocos cm, que es donde la lectura de
 // color es confiable. Ahi se detiene, espera una lectura valida y clasifica con
 // MatchColor. Si es el color buscado avisa OBJECT_FOUND a la Base, con el objeto
 // a searchObjectAheadMm frente al robot; si no lo es, o si no llega antes de
-// SEARCH_APPROACH_TIMEOUT, evade y vuelve a patrullar.
+// searchApproachTimeoutMs, evade y vuelve a patrullar.
 //******************************************************************************
 void StateSearchApproach() {
 	if (!search.active || !frontSensorInitialized) {
@@ -709,7 +709,7 @@ void StateSearchApproach() {
 		return;
 	}
 
-	if (millis() - search.approachStart > SEARCH_APPROACH_TIMEOUT) {
+	if (millis() - search.approachStart > searchApproachTimeoutMs) {
 		ConfigureHBridge(0, 0);
 		MessageDebugf("DEBUG: -1, ID: %s, SEARCH: aproximación agotada — evadiendo",
 		              robotID.c_str());
@@ -717,7 +717,7 @@ void StateSearchApproach() {
 		return;
 	}
 
-	if (frontSensor.readProximity() < SEARCH_PROX_NEAR) {
+	if (frontSensor.readProximity() < searchProxNear) {
 		return;
 	}
 
