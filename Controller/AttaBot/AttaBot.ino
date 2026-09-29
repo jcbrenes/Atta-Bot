@@ -218,13 +218,29 @@ unsigned long lastPoseAcceptMs = 0;
 
 // IMU
 const float conversionFactor = 8192.0;
+// Intentos de conexion con la IMU al arrancar, y la espera entre uno y otro.
+const int imuMaxConnectionAttempts = 3;
+const unsigned long imuRetryDelayMs = 500;
+// Tope de paquetes que LeerYaw vacia del FIFO del DMP en una sola llamada.
+const int imuMaxFifoPacketsPerRead = 20;
+// El DMP entrega los cuaterniones en formato Q30: el entero dividido por 2^30.
+const double dmpQuaternionScale = 1073741824.0;
+// Rota el yaw del DMP al marco del robot (+90) y lo deja positivo (+360).
+const double yawFrameOffsetDeg = 450.0;
+// Cuanto queda encendido el LED verde que avisa que la IMU arranco bien.
+const unsigned long imuReadyLedMs = 1000;
 float yaw;
 float imuGravity;
-// Solo pasa a true si setupIMU() completo sin errores.
+// Solo pasa a true si SetupIMU() completo sin errores.
 bool imuAvailable = false;
 
 // LEDs
 int maxBrightness = 140;
+// Periodo de refresco del LED en color fijo.
+const unsigned long ledSolidRefreshMs = 50;
+// Parpadeos que avisan en que paso fallo el arranque de la IMU.
+const unsigned long ledImuMissingBlinkMs = 500;
+const unsigned long ledDmpErrorBlinkMs = 300;
 
 // Batería
 volatile unsigned long lowBatteryTime = 0;
@@ -491,14 +507,8 @@ inline float CalculateDistance(float x1, float y1, float x2, float y2);
 inline float CalculateAngleToTarget(float x1, float y1, float x2, float y2);
 inline float NormalizeAngle(float angle);
 
-// LED
-void setLedColor(uint8_t red, uint8_t green, uint8_t blue);
-void setLedBrightness(uint8_t brightness);
-void setLedBlink(uint8_t red, uint8_t green, uint8_t blue,
-                 unsigned long intervalMs);
-
 // IMU
-void setupIMU();
+void SetupIMU();
 void SaveIMUBias(biasStore* store);
 void LeerYaw();
 void EkfTick();
@@ -850,7 +860,7 @@ void setup() {
   // IMPORTANTE: La IMU debe inicializarse ANTES que el APDS9960.
   // Invertir este orden rompe silenciosamente la init del ICM-20948 en el bus I2C.
   DebugSerialPrintln("[10] Inicializando IMU ICM-20948...");
-  setupIMU();
+  SetupIMU();
   if (imuAvailable) {
     DebugSerialPrintln("[10] IMU OK");
   } else {
