@@ -218,6 +218,7 @@ unsigned long lastPoseAcceptMs = 0;
 
 // IMU
 const float conversionFactor = 8192.0;
+const float secondsPerMillisecond = 0.001f;
 // Intentos de conexion con la IMU al arrancar, y la espera entre uno y otro.
 const int imuMaxConnectionAttempts = 3;
 const unsigned long imuRetryDelayMs = 500;
@@ -286,6 +287,11 @@ SearchState search;
 const int SEARCH_CREEP_PWM = 70;
 const uint8_t SEARCH_PROX_NEAR = 180;
 const unsigned long SEARCH_APPROACH_TIMEOUT = 6000;
+// Maniobra con la que la busqueda se aleja de un candidato descartado: giro a un
+// lado al azar, avance corto, y una patrulla RANDOM_WALK de este largo.
+const int searchEvadeTurnDeg = 60;
+const int searchEvadeAdvanceMm = 150;
+const unsigned long searchPatrolDurationMs = 600000;
 
 // Exposicion del canal de COLOR del APDS9960: ganancia (1/4/16/64x) y tiempo de
 // integracion en ms. El begin() de la libreria arranca en 4x y 10ms, y con eso
@@ -330,6 +336,8 @@ uint16_t colorWbR = 0, colorWbG = 0, colorWbB = 0;
 // con COLOR_K (persistido en NVS): el 1.5 original se eligio sin datos, y el
 // 2026-09-28 el azul real de Atta_1 dio B/G 1.43-1.53 a distancia de lectura.
 const float COLOR_MATCH_K_DEFAULT = 1.5f;
+// Por debajo de esta luz total (canal C) la proporcion entre canales es ruido.
+const uint16_t colorMinClear = 10;
 float colorMatchK = COLOR_MATCH_K_DEFAULT;
 
 ObstacleState obstacles;
