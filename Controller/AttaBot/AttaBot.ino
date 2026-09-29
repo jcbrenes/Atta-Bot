@@ -157,6 +157,31 @@ const float maxRobotAngleMargin = 80;
 // Patrones de ocupacion (izquierda-centro-derecha) con un solo lateral activo.
 const int obstaclePatternLeft = 0b100;
 const int obstaclePatternRight = 0b001;
+const int obstaclePatternCenter = 0b010;
+const int obstaclePatternLeftCenter = 0b110;
+const int obstaclePatternCenterRight = 0b011;
+const int obstaclePatternAll = 0b111;
+
+// Tabla de evasion segun el patron de ocupacion: angulo del rodeo y avance.
+// Con un lateral se dobla al lado contrario; con el frente, a un lado al azar;
+// con frente y un lateral, un giro recto; con los tres, casi media vuelta.
+const int evadeSideAngleDeg = 45;
+const int evadeSideAdvanceMm = 120;
+const int evadeFrontAngleDeg = 60;
+const int evadeFrontAdvanceMm = 150;
+const int evadeCornerAngleDeg = 90;
+const int evadeCornerAdvanceMm = 150;
+const int evadeBlockedAngleDeg = 135;
+const int evadeBlockedAdvanceMm = 100;
+// Retroceso antes de rodear un obstaculo de frente, y el retroceso mas largo
+// del escape de deadlock, como multiplos de reverseDistance.
+const double evadeFrontRetreatFactor = 1.5;
+const int forcedRetreatFactor = 3;
+// Datos de obstaculo mas viejos que esto ya no describen lo que hay adelante.
+const unsigned long evasionDataMaxAgeMs = 1500;
+// Al retomar tras una evasion, restos menores que estos no valen un tramo.
+const float resumeMinMoveMm = 20;
+const float resumeMinTurnDeg = 5;
 const int obstacleWaitTime = 600;
 const int reverseDistance = -40;
 
@@ -219,6 +244,12 @@ const char *debugMessage =
 // Random Walk
 const std::array<int, 7> possibleAngles = {30, 45, 60, 75, 90, 135, 180};
 const std::array<int, 4> possibleAdvances = {200, 250, 300, 350};
+// Probabilidad relativa de cada tramo del random walk: girar a un lado, avanzar
+// o girar al otro. El indice de las tablas se sortea sobre un rango rwIndexSpread
+// veces mas grande que la tabla.
+const int rwTurnProbability = 15;
+const int rwMoveProbability = 70;
+const int rwIndexSpread = 10;
 enum possibleDirections { TURN_POS = 0, MOVE_FORWARD, TURN_NEG };
 
 // Filtro de plausibilidad fisica de la pose que manda la camara.
@@ -337,6 +368,8 @@ const unsigned long SEARCH_APPROACH_TIMEOUT = 6000;
 // lado al azar, avance corto, y una patrulla RANDOM_WALK de este largo.
 const int searchEvadeTurnDeg = 60;
 const int searchEvadeAdvanceMm = 150;
+// Al encontrar el color, el objeto queda a esta distancia frente al robot.
+const float searchObjectAheadMm = 100.0f;
 const unsigned long searchPatrolDurationMs = 600000;
 
 // Exposicion del canal de COLOR del APDS9960: ganancia (1/4/16/64x) y tiempo de
@@ -484,8 +517,18 @@ const float imuTurnBrakeLead = 3.0f;
 const unsigned long imuTurnSettleMs = 400;
 const float imuTurnTolerance = 3.0f;
 const int imuTurnMaxCorrections = 4;
+// Si una rueda anduvo mas que esto sin que el yaw llegara (IMU congelada), el
+// giro se cierra por encoders: factor sobre el arco pedido mas un margen.
+const float imuTurnFailsafeFactor = 1.5f;
+const float imuTurnFailsafeMarginMm = 20.0f;
 
 const int instructionCompletedDelay = 400;
+// Si lo que bloquea es otro robot, alcanza con esperar a que se aparte.
+const int robotObstacleWaitMs = instructionCompletedDelay / 2;
+// Pausa antes de reintentar cuando la navegacion se aborta sin pose ni Base.
+const int navAbortWaitMs = 500;
+// Valor de MESSAGE_BASE que pide avisar READY a la Base.
+const int messageBaseReady = 1;
 std::array<float, 2> fsmInstruction;
 std::deque<std::array<float, 2>> instructionList;
 
