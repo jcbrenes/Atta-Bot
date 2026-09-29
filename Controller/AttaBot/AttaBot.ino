@@ -611,10 +611,8 @@ void MaybeDisperseHop();
 int  MeetSlotIndex(float tx, float ty, float ring, int n);
 bool IsRobotObstacle(float x2, float y2, float angle, int sensors, String id);
 void ReadSerialCommands();
-// Nota: CalculateDistance, NormalizeAngle e InRange están definidas inline en utils.h
-// Se redeclaran aquí para garantizar visibilidad desde este translation unit
+// CalculateDistance y NormalizeAngle estan definidas inline en utils.h.
 inline float CalculateDistance(float x1, float y1, float x2, float y2);
-inline float CalculateAngleToTarget(float x1, float y1, float x2, float y2);
 inline float NormalizeAngle(float angle);
 
 // IMU

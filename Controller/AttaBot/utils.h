@@ -96,14 +96,13 @@ struct PidController {
 	const float samplingTime;
 	const float minWorkCycleLimit;
 	const float maxWorkCycleLimit;
-	float offsetSumError;
 	float sumError;
 	float previousError;
 	float error;
 	float differentialError;
 
 	PidController(KalmanFilter k, PidConstants p, float tiempo, float limiteMin, float limiteMax)
-	    : kf(k), pidConst(p), sumError(0), previousError(0), error(0), offsetSumError(0),
+	    : kf(k), pidConst(p), sumError(0), previousError(0), error(0),
 	      samplingTime(tiempo), minWorkCycleLimit(limiteMin), maxWorkCycleLimit(limiteMax) {}
 
 	//**************************************************************************
@@ -185,7 +184,6 @@ struct BiasStore {
 		biasCPassZ = 0;
 	}
 };
-
 
 
 // ============================================================================
@@ -276,17 +274,6 @@ struct InterruptionContext {
 		leftPulsesBeforeStop = 0;
 		rightPulsesBeforeStop = 0;
 	}
-
-	//**************************************************************************
-	// Dice si queda un resto de movimiento que valga la pena retomar.
-	//
-	// @param minimumDistance Resto minimo, en mm.
-	//
-	// @return true si hay una instruccion interrumpida con mas resto que eso.
-	//**************************************************************************
-	bool HasRemainingMovement(float minimumDistance = 20) {
-		return wasInterrupted && abs(remainingValue) > minimumDistance;
-	}
 };
 
 
@@ -336,13 +323,6 @@ struct EvasionTracker {
 	//**************************************************************************
 	bool ShouldRetreat() {
 		return forceRetreat;
-	}
-
-	//**************************************************************************
-	// @return true si a una evasion mas se pide el escape.
-	//**************************************************************************
-	bool IsInCriticalState() {
-		return consecutiveEvasions >= maxConsecutiveEvasions - 1;
 	}
 };
 
@@ -618,7 +598,6 @@ struct MovementMetrics {
 	float currentRightSpeed = 0.0;
 	unsigned long previousMillis = 0;
 	unsigned long steadyStatePreviousMillis = 0;
-	unsigned long resetEpoch = 0;
 
 	//**************************************************************************
 	// Pone en cero los contadores y velocidades del lazo de control (no los de
@@ -631,30 +610,6 @@ struct MovementMetrics {
 		pastRightPulseCount = 0;
 		currentLeftSpeed = 0.0;
 		currentRightSpeed = 0.0;
-		resetEpoch++;
-	}
-
-	//**************************************************************************
-	// @return Promedio de la velocidad de las dos ruedas, en mm/s.
-	//**************************************************************************
-	float GetAverageSpeed() {
-		return (currentLeftSpeed + currentRightSpeed) / 2.0;
-	}
-
-	//**************************************************************************
-	// @param mmPerPulse Milimetros por pulso de encoder.
-	//
-	// @return Promedio de lo recorrido por las dos ruedas, en mm.
-	//**************************************************************************
-	float GetAverageDistance(float mmPerPulse) {
-		return ((pastLeftPulseCount + pastRightPulseCount) / 2.0) * mmPerPulse;
-	}
-
-	//**************************************************************************
-	// @return true si las dos ruedas estan practicamente quietas.
-	//**************************************************************************
-	bool IsStationary() {
-		return abs(currentLeftSpeed) < 0.1 && abs(currentRightSpeed) < 0.1;
 	}
 };
 
@@ -715,19 +670,6 @@ struct LedController {
 		currentState = OFF;
 	}
 
-	//**************************************************************************
-	// @return true si el LED esta parpadeando.
-	//**************************************************************************
-	bool IsBlinking() {
-		return currentState == BLINKING;
-	}
-
-	//**************************************************************************
-	// @return true si el LED esta en color fijo.
-	//**************************************************************************
-	bool IsSolid() {
-		return currentState == SOLID;
-	}
 
 	void Update();
 };
@@ -754,34 +696,6 @@ inline float NormalizeAngle(float angle) {
 	return angle;
 }
 
-
-
-//******************************************************************************
-// Calcula el rumbo desde un punto hacia otro.
-//
-// @param x1 Coordenada x del origen.
-// @param y1 Coordenada y del origen.
-// @param x2 Coordenada x del objetivo.
-// @param y2 Coordenada y del objetivo.
-//
-// @return El rumbo, en grados.
-//******************************************************************************
-inline float CalculateAngleToTarget(float x1, float y1, float x2, float y2) {
-	return atan2(y2 - y1, x2 - x1) * RAD_TO_DEG;
-}
-
-//******************************************************************************
-// Dice si un valor cae dentro de un rango cerrado.
-//
-// @param value Valor a verificar.
-// @param min Limite inferior.
-// @param max Limite superior.
-//
-// @return true si min <= value <= max.
-//******************************************************************************
-inline bool InRange(float value, float min, float max) {
-	return value >= min && value <= max;
-}
 
 //******************************************************************************
 // Estado del navegador reactivo, que sirve a GT, a la congregacion y a las
