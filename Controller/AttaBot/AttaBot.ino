@@ -102,13 +102,13 @@ float yawScale = 1.0f;
 // fuerzan la promoción en el call site y no dependen ni de FastLED ni de
 // DEG_TO_RAD. Diagnosticado el 2026-07-29, ver Controller/Readme.md.
 inline float DegToRad(float degrees) {
-  return degrees * 0.017453292519943295f;
+	return degrees * 0.017453292519943295f;
 }
 
 // Grados de giro en el lugar → arco (mm) que recorre cada rueda. Única vía
 // permitida para esa conversión, que antes vivía repetida en 9 lugares.
 inline float DegToArc(float degrees) {
-  return DegToRad(degrees) * centerToWheelDistance;
+	return DegToRad(degrees) * centerToWheelDistance;
 }
 
 // Muestreo y velocidad
@@ -524,79 +524,79 @@ void SearchEvadeAndResume();
 // Barre el bus I2C y lista lo que responde. Diagnostico de banco: si la IMU o
 // el APDS9960 no arrancan, esto dice si el problema es el cable o la libreria.
 void i2cScan() {
-  Serial.println("\n=== I2C SCAN ===");
-  int found = 0;
-  for (byte addr = 1; addr < 127; addr++) {
-    Wire.beginTransmission(addr);
-    byte error = Wire.endTransmission();
-    if (error == 0) {
-      Serial.printf("  Dispositivo en 0x%02X", addr);
-      if (addr == 0x68) Serial.print("  ← IMU (AD0=GND)");
-      if (addr == 0x69) Serial.print("  ← IMU (AD0=VCC)");
-      if (addr == 0x39) Serial.print("  ← APDS9960");
-      Serial.println();
-      found++;
-    }
-  }
-  Serial.printf("  Total: %d dispositivo(s)\n", found);
-  Serial.println("================\n");
+	Serial.println("\n=== I2C SCAN ===");
+	int found = 0;
+	for (byte addr = 1; addr < 127; addr++) {
+		Wire.beginTransmission(addr);
+		byte error = Wire.endTransmission();
+		if (error == 0) {
+			Serial.printf("  Dispositivo en 0x%02X", addr);
+			if (addr == 0x68) Serial.print("  ← IMU (AD0=GND)");
+			if (addr == 0x69) Serial.print("  ← IMU (AD0=VCC)");
+			if (addr == 0x39) Serial.print("  ← APDS9960");
+			Serial.println();
+			found++;
+		}
+	}
+	Serial.printf("  Total: %d dispositivo(s)\n", found);
+	Serial.println("================\n");
 }
 
 // Encoder en cuadratura de la rueda izquierda. Compara la lectura anterior con
 // la nueva y suma o resta segun la transicion, de modo que el conteo lleva
 // signo y sobrevive a los rebotes.
 void IRAM_ATTR LeftWheelPulses() {
-  int MSB = digitalRead(leftEncoderC2);
-  int LSB = digitalRead(leftEncoderC1);
-  int encoder = (MSB << 1) | LSB;
-  int sum = (pastLeftEncoder << 2) | encoder;
-  if (sum == 0b1101 || sum == 0b0100 || sum == 0b0010 || sum == 0b1011) {
-    movement.leftPulseCount++;
-    movement.odoLeft++;
-  } else if (sum == 0b1110 || sum == 0b0111 || sum == 0b0001 || sum == 0b1000) {
-    movement.leftPulseCount--;
-    movement.odoLeft--;
-  }
-  pastLeftEncoder = encoder;
+	int MSB = digitalRead(leftEncoderC2);
+	int LSB = digitalRead(leftEncoderC1);
+	int encoder = (MSB << 1) | LSB;
+	int sum = (pastLeftEncoder << 2) | encoder;
+	if (sum == 0b1101 || sum == 0b0100 || sum == 0b0010 || sum == 0b1011) {
+		movement.leftPulseCount++;
+		movement.odoLeft++;
+	} else if (sum == 0b1110 || sum == 0b0111 || sum == 0b0001 || sum == 0b1000) {
+		movement.leftPulseCount--;
+		movement.odoLeft--;
+	}
+	pastLeftEncoder = encoder;
 }
 
 // Encoder en cuadratura de la rueda derecha, espejo del izquierdo.
 void IRAM_ATTR RightWheelPulses() {
-  int MSB = digitalRead(rightEncoderC1);
-  int LSB = digitalRead(rightEncoderC2);
-  int encoder = (MSB << 1) | LSB;
-  int sum = (pastRightEncoder << 2) | encoder;
-  if (sum == 0b1101 || sum == 0b0100 || sum == 0b0010 || sum == 0b1011) {
-    movement.rightPulseCount++;
-    movement.odoRight++;
-  } else if (sum == 0b1110 || sum == 0b0111 || sum == 0b0001 || sum == 0b1000) {
-    movement.rightPulseCount--;
-    movement.odoRight--;
-  }
-  pastRightEncoder = encoder;
+	int MSB = digitalRead(rightEncoderC1);
+	int LSB = digitalRead(rightEncoderC2);
+	int encoder = (MSB << 1) | LSB;
+	int sum = (pastRightEncoder << 2) | encoder;
+	if (sum == 0b1101 || sum == 0b0100 || sum == 0b0010 || sum == 0b1011) {
+		movement.rightPulseCount++;
+		movement.odoRight++;
+	} else if (sum == 0b1110 || sum == 0b0111 || sum == 0b0001 || sum == 0b1000) {
+		movement.rightPulseCount--;
+		movement.odoRight--;
+	}
+	pastRightEncoder = encoder;
 }
 
 // Flanco del infrarrojo izquierdo. Solo anota el instante: el filtro por
 // duracion minima corre en ReadSensors, fuera de la interrupcion.
 void IRAM_ATTR DetectLeftObstacle() {
-  if (lateralSensorsEnabled && digitalRead(leftInfraredSensor) == LOW) {
-    leftObsStartTime = micros();
-  }
+	if (lateralSensorsEnabled && digitalRead(leftInfraredSensor) == LOW) {
+		leftObsStartTime = micros();
+	}
 }
 
 // Flanco del infrarrojo derecho, espejo del izquierdo.
 void IRAM_ATTR DetectRightObstacle() {
-  if (lateralSensorsEnabled && digitalRead(rightInfraredSensor) == LOW) {
-    rightObsStartTime = micros();
-  }
+	if (lateralSensorsEnabled && digitalRead(rightInfraredSensor) == LOW) {
+		rightObsStartTime = micros();
+	}
 }
 
 // Aviso de bateria baja. Anota el instante para que el filtro por duracion
 // descarte los bajones momentaneos que produce el arranque de los motores.
 void LowBattery() {
-  if (digitalRead(batteryStatus) == LOW) {
-    lowBatteryTime = millis();
-  }
+	if (digitalRead(batteryStatus) == LOW) {
+		lowBatteryTime = millis();
+	}
 }
 
 // ============================================================================
@@ -607,124 +607,124 @@ void LowBattery() {
 // primera vez. Cada robot tiene el suyo: se calibran contra ArUco y se midieron
 // diferencias de ~2% entre unidades.
 void InitializePPR() {
-  preferences.begin("attabot-config", false);
+	preferences.begin("attabot-config", false);
 
-  float storedPPR = preferences.getFloat("ppr", 0);
+	float storedPPR = preferences.getFloat("ppr", 0);
 
-  if (storedPPR == 0) {
-    preferences.putFloat("ppr", pulsesPerRev);
-    DebugSerialPrintf("PPR inicial guardado: %.2f\n", pulsesPerRev);
-  } else {
-    pulsesPerRev = storedPPR;
-    DebugSerialPrintf("PPR cargado desde memoria: %.2f\n", pulsesPerRev);
-  }
+	if (storedPPR == 0) {
+		preferences.putFloat("ppr", pulsesPerRev);
+		DebugSerialPrintf("PPR inicial guardado: %.2f\n", pulsesPerRev);
+	} else {
+		pulsesPerRev = storedPPR;
+		DebugSerialPrintf("PPR cargado desde memoria: %.2f\n", pulsesPerRev);
+	}
 
-  updateMillimetersPerPulse();
+	updateMillimetersPerPulse();
 
-  yawScale = preferences.getFloat("yaw_scale", 1.0f);
-  DebugSerialPrintf("Yaw scale: %.4f\n", yawScale);
+	yawScale = preferences.getFloat("yaw_scale", 1.0f);
+	DebugSerialPrintf("Yaw scale: %.4f\n", yawScale);
 
-  centralIRThreshold = preferences.getInt("ir_cen_thr", 2);
-  DebugSerialPrintf("Umbral IR central: %d\n", centralIRThreshold);
+	centralIRThreshold = preferences.getInt("ir_cen_thr", 2);
+	DebugSerialPrintf("Umbral IR central: %d\n", centralIRThreshold);
 
-  colorWbR = preferences.getUShort("cwb_r", 0);
-  colorWbG = preferences.getUShort("cwb_g", 0);
-  colorWbB = preferences.getUShort("cwb_b", 0);
-  colorMatchK = preferences.getFloat("color_k", COLOR_MATCH_K_DEFAULT);
-  DebugSerialPrintf("Umbral de color k: %.2f\n", colorMatchK);
-  DebugSerialPrintf("Balance de blancos del color: %u/%u/%u%s\n", colorWbR,
-                    colorWbG, colorWbB,
-                    (colorWbR && colorWbG && colorWbB) ? "" : " (SIN CALIBRAR)");
+	colorWbR = preferences.getUShort("cwb_r", 0);
+	colorWbG = preferences.getUShort("cwb_g", 0);
+	colorWbB = preferences.getUShort("cwb_b", 0);
+	colorMatchK = preferences.getFloat("color_k", COLOR_MATCH_K_DEFAULT);
+	DebugSerialPrintf("Umbral de color k: %.2f\n", colorMatchK);
+	DebugSerialPrintf("Balance de blancos del color: %u/%u/%u%s\n", colorWbR,
+	                  colorWbG, colorWbB,
+	                  (colorWbR && colorWbG && colorWbB) ? "" : " (SIN CALIBRAR)");
 
-  preferences.end();
+	preferences.end();
 
-  uint64_t chipid = ESP.getEfuseMac();
-  DebugSerialPrintf("Robot Chip ID: %04X%08X\n", (uint16_t)(chipid >> 32),
-                    (uint32_t)chipid);
+	uint64_t chipid = ESP.getEfuseMac();
+	DebugSerialPrintf("Robot Chip ID: %04X%08X\n", (uint16_t)(chipid >> 32),
+	                  (uint32_t)chipid);
 }
 
 // Persiste el vector del blanco del sensor de color. (0,0,0) lo desactiva.
 void SaveColorWhiteBalance(uint16_t r, uint16_t g, uint16_t b) {
-  colorWbR = r;
-  colorWbG = g;
-  colorWbB = b;
-  preferences.begin("attabot-config", false);
-  preferences.putUShort("cwb_r", r);
-  preferences.putUShort("cwb_g", g);
-  preferences.putUShort("cwb_b", b);
-  preferences.end();
-  DebugSerialPrintf("Balance de blancos guardado: %u/%u/%u\n", r, g, b);
+	colorWbR = r;
+	colorWbG = g;
+	colorWbB = b;
+	preferences.begin("attabot-config", false);
+	preferences.putUShort("cwb_r", r);
+	preferences.putUShort("cwb_g", g);
+	preferences.putUShort("cwb_b", b);
+	preferences.end();
+	DebugSerialPrintf("Balance de blancos guardado: %u/%u/%u\n", r, g, b);
 }
 
 // Persiste un PPR nuevo y recalcula lo que depende de el.
 void SavePPR(float newPPR) {
-  preferences.begin("attabot-config", false);
-  preferences.putFloat("ppr", newPPR);
-  preferences.end();
-  DebugSerialPrintf("PPR guardado permanentemente: %.2f\n", newPPR);
+	preferences.begin("attabot-config", false);
+	preferences.putFloat("ppr", newPPR);
+	preferences.end();
+	DebugSerialPrintf("PPR guardado permanentemente: %.2f\n", newPPR);
 }
 
 // Carga las constantes del PID desde NVS, o guarda las de fabrica la primera
 // vez.
 void InitializePID() {
-  preferences.begin("attabot-config", false);
-  int   savedRes = preferences.getInt  ("pid_res", -1);
-  float kp       = preferences.getFloat("pid_kp",  -1.0f);
-  float ki       = preferences.getFloat("pid_ki",  -1.0f);
-  float kd       = preferences.getFloat("pid_kd",  -1.0f);
-  preferences.end();
+	preferences.begin("attabot-config", false);
+	int   savedRes = preferences.getInt  ("pid_res", -1);
+	float kp       = preferences.getFloat("pid_kp",  -1.0f);
+	float ki       = preferences.getFloat("pid_ki",  -1.0f);
+	float kd       = preferences.getFloat("pid_kd",  -1.0f);
+	preferences.end();
 
-  if (kp > 0.0f && savedRes == pwm_resolution) {
-    leftControl.pidConst.kp  = kp;
-    leftControl.pidConst.ki  = ki;
-    leftControl.pidConst.kd  = kd;
-    rightControl.pidConst.kp = kp;
-    rightControl.pidConst.ki = ki;
-    rightControl.pidConst.kd = kd;
-    DebugSerialPrintf("PID cargado desde flash: Kp=%.2f Ki=%.2f Kd=%.3f\n", kp, ki, kd);
-  } else {
-    if (kp > 0.0f && savedRes != pwm_resolution) {
-      DebugSerialPrintf("PID en flash descartado: guardado con %d-bit, actual %d-bit\n",
-                        savedRes, pwm_resolution);
-    }
-    DebugSerialPrintf("PID usando defaults: Kp=%.2f Ki=%.2f Kd=%.3f\n",
-                      leftControl.pidConst.kp, leftControl.pidConst.ki, leftControl.pidConst.kd);
-  }
+	if (kp > 0.0f && savedRes == pwm_resolution) {
+		leftControl.pidConst.kp  = kp;
+		leftControl.pidConst.ki  = ki;
+		leftControl.pidConst.kd  = kd;
+		rightControl.pidConst.kp = kp;
+		rightControl.pidConst.ki = ki;
+		rightControl.pidConst.kd = kd;
+		DebugSerialPrintf("PID cargado desde flash: Kp=%.2f Ki=%.2f Kd=%.3f\n", kp, ki, kd);
+	} else {
+		if (kp > 0.0f && savedRes != pwm_resolution) {
+			DebugSerialPrintf("PID en flash descartado: guardado con %d-bit, actual %d-bit\n",
+			                  savedRes, pwm_resolution);
+		}
+		DebugSerialPrintf("PID usando defaults: Kp=%.2f Ki=%.2f Kd=%.3f\n",
+		                  leftControl.pidConst.kp, leftControl.pidConst.ki, leftControl.pidConst.kd);
+	}
 }
 
 // Persiste constantes de PID nuevas.
 void SavePID(float kp, float ki, float kd) {
-  preferences.begin("attabot-config", false);
-  preferences.putInt  ("pid_res", pwm_resolution);
-  preferences.putFloat("pid_kp",  kp);
-  preferences.putFloat("pid_ki",  ki);
-  preferences.putFloat("pid_kd",  kd);
-  preferences.end();
-  DebugSerialPrintf("PID guardado (%d-bit): Kp=%.2f Ki=%.2f Kd=%.3f\n",
-                    pwm_resolution, kp, ki, kd);
+	preferences.begin("attabot-config", false);
+	preferences.putInt  ("pid_res", pwm_resolution);
+	preferences.putFloat("pid_kp",  kp);
+	preferences.putFloat("pid_ki",  ki);
+	preferences.putFloat("pid_kd",  kd);
+	preferences.end();
+	DebugSerialPrintf("PID guardado (%d-bit): Kp=%.2f Ki=%.2f Kd=%.3f\n",
+	                  pwm_resolution, kp, ki, kd);
 }
 
 // Persiste los sesgos de giroscopo y acelerometro que dejo la calibracion del
 // DMP, para no tener que repetirla en cada arranque.
 void SaveIMUBias(biasStore* store) {
-  preferences.begin("attabot-config", false);
-  preferences.putInt("bias_gx", store->biasGyroX);
-  preferences.putInt("bias_gy", store->biasGyroY);
-  preferences.putInt("bias_gz", store->biasGyroZ);
-  preferences.putInt("bias_ax", store->biasAccelX);
-  preferences.putInt("bias_ay", store->biasAccelY);
-  preferences.putInt("bias_az", store->biasAccelZ);
-  preferences.putInt("bias_cx", store->biasCPassX);
-  preferences.putInt("bias_cy", store->biasCPassY);
-  preferences.putInt("bias_cz", store->biasCPassZ);
-  preferences.end();
-  DebugSerialPrintln("Bias IMU guardados en Preferences");
+	preferences.begin("attabot-config", false);
+	preferences.putInt("bias_gx", store->biasGyroX);
+	preferences.putInt("bias_gy", store->biasGyroY);
+	preferences.putInt("bias_gz", store->biasGyroZ);
+	preferences.putInt("bias_ax", store->biasAccelX);
+	preferences.putInt("bias_ay", store->biasAccelY);
+	preferences.putInt("bias_az", store->biasAccelZ);
+	preferences.putInt("bias_cx", store->biasCPassX);
+	preferences.putInt("bias_cy", store->biasCPassY);
+	preferences.putInt("bias_cz", store->biasCPassZ);
+	preferences.end();
+	DebugSerialPrintln("Bias IMU guardados en Preferences");
 }
 
 // Recalcula la constante de conversion pulso->mm. Hay que llamarla despues de
 // cambiar el PPR o la circunferencia de rueda.
 void updateMillimetersPerPulse() {
-  millimetersPerPulse = wheelCircumference / pulsesPerRev;
+	millimetersPerPulse = wheelCircumference / pulsesPerRev;
 }
 
 // Arranque: pines, PWM de motores, interrupciones de encoder e infrarrojos,
@@ -735,141 +735,141 @@ void updateMillimetersPerPulse() {
 // afuera a alguno.
 void setup() {
 #ifdef DebugSerial
-  Serial.begin(115200);
-  delay(500);
-  Serial.println("\n\n=== INICIO DE SETUP ===");
+	Serial.begin(115200);
+	delay(500);
+	Serial.println("\n\n=== INICIO DE SETUP ===");
 #endif
 
-  // Delay aleatorio para evitar colisiones DHCP cuando múltiples ESP32 arrancan
-  // juntos Usa la MAC address como semilla para que cada robot tenga un delay
-  // único
-  randomSeed(ESP.getEfuseMac());
-  unsigned long startupDelay = random(100, 2000);
-  DebugSerialPrintf("Esperando %lu ms antes de iniciar WiFi...\n",
-                    startupDelay);
-  delay(startupDelay);
+	// Delay aleatorio para evitar colisiones DHCP cuando múltiples ESP32 arrancan
+	// juntos Usa la MAC address como semilla para que cada robot tenga un delay
+	// único
+	randomSeed(ESP.getEfuseMac());
+	unsigned long startupDelay = random(100, 2000);
+	DebugSerialPrintf("Esperando %lu ms antes de iniciar WiFi...\n",
+	                  startupDelay);
+	delay(startupDelay);
 
-  DebugSerialPrintln("[1] Inicializando PPR desde flash...");
-  InitializePPR();
-  DebugSerialPrintln("[1] PPR OK");
+	DebugSerialPrintln("[1] Inicializando PPR desde flash...");
+	InitializePPR();
+	DebugSerialPrintln("[1] PPR OK");
 
-  DebugSerialPrintln("[1b] Inicializando PID desde flash...");
-  InitializePID();
-  DebugSerialPrintln("[1b] PID OK");
+	DebugSerialPrintln("[1b] Inicializando PID desde flash...");
+	InitializePID();
+	DebugSerialPrintln("[1b] PID OK");
 
-  // Reloj del LEDC clavado en APB (80MHz), antes de cualquier canal (con
-  // canales ya tomados la llamada falla a propósito). Por defecto el driver va
-  // en LEDC_AUTO_CLK y lo elige el PRIMER periférico que se attachea; los
-  // motores a 1kHz/14-bit necesitan 16.384MHz de fuente, que solo sale de APB,
-  // y los 4 timers low-speed comparten un único mux de reloj. Cuando el servo
-  // frontal (50Hz/10-bit) se lo llevaba al reloj lento, los ledcAttach() de
-  // los motores fallaban y el robot no giraba ni avanzaba (2026-07-29). El
-  // servo ya no está, pero esto deja el reloj explícito en vez de heredado.
-  DebugSerialPrintln("[2] Fijando reloj del LEDC en APB...");
-  if (!ledcSetClockSource(LEDC_USE_APB_CLK))
-    DebugSerialPrintln("[2] AVISO: no se pudo fijar el reloj del LEDC en APB");
+	// Reloj del LEDC clavado en APB (80MHz), antes de cualquier canal (con
+	// canales ya tomados la llamada falla a propósito). Por defecto el driver va
+	// en LEDC_AUTO_CLK y lo elige el PRIMER periférico que se attachea; los
+	// motores a 1kHz/14-bit necesitan 16.384MHz de fuente, que solo sale de APB,
+	// y los 4 timers low-speed comparten un único mux de reloj. Cuando el servo
+	// frontal (50Hz/10-bit) se lo llevaba al reloj lento, los ledcAttach() de
+	// los motores fallaban y el robot no giraba ni avanzaba (2026-07-29). El
+	// servo ya no está, pero esto deja el reloj explícito en vez de heredado.
+	DebugSerialPrintln("[2] Fijando reloj del LEDC en APB...");
+	if (!ledcSetClockSource(LEDC_USE_APB_CLK))
+	DebugSerialPrintln("[2] AVISO: no se pudo fijar el reloj del LEDC en APB");
 
-  DebugSerialPrintln("[3] Inicializando motores PWM...");
-  bool pwmOk = ledcAttach(leftMotorForward,  pwm_freq, pwm_resolution)
-             & ledcAttach(leftMotorBackward,  pwm_freq, pwm_resolution)
-             & ledcAttach(rightMotorForward,  pwm_freq, pwm_resolution)
-             & ledcAttach(rightMotorBackward, pwm_freq, pwm_resolution);
-  if (!pwmOk) DebugSerialPrintf("[3] ERROR: ledcAttach falló — freq=%d res=%d "
-                                "incompatibles, o algo más se quedó con el "
-                                "reloj del LEDC (ver nota en [2])\n",
-                                 pwm_freq, pwm_resolution);
-  // Frecuencia REAL del timer, no la pedida: si el LEDC tuvo que ajustar (o si
-  // otro periférico le movió el reloj), acá se ve. Debe leer 1000Hz.
-  // ledcReadFreq() mide el CANAL y devuelve 0 si el duty es 0 (core 3.3.11,
-  // esp32-hal-ledc.c:411), y en el arranque las ruedas están quietas: hay que
-  // darle un duty mínimo para que la lectura sea legible. 1/16384 son 61ns de
-  // pulso, muy por debajo del 20% que el puente H necesita para mover el motor.
-  ledcWrite(leftMotorForward, 1);
-  uint32_t realPwmFreq = ledcReadFreq(leftMotorForward);
-  ledcWrite(leftMotorForward, 0);
-  DebugSerialPrintf("[3] Motores PWM: %dHz %d-bit (max=%d) %s — real=%uHz\n",
-                    pwm_freq, pwm_resolution, maxPWMValue, pwmOk ? "OK" : "FALLO",
-                    realPwmFreq);
+	DebugSerialPrintln("[3] Inicializando motores PWM...");
+	bool pwmOk = ledcAttach(leftMotorForward,  pwm_freq, pwm_resolution)
+	           & ledcAttach(leftMotorBackward,  pwm_freq, pwm_resolution)
+	           & ledcAttach(rightMotorForward,  pwm_freq, pwm_resolution)
+	           & ledcAttach(rightMotorBackward, pwm_freq, pwm_resolution);
+	if (!pwmOk) DebugSerialPrintf("[3] ERROR: ledcAttach falló — freq=%d res=%d "
+	                              "incompatibles, o algo más se quedó con el "
+	                              "reloj del LEDC (ver nota en [2])\n",
+	                               pwm_freq, pwm_resolution);
+	// Frecuencia REAL del timer, no la pedida: si el LEDC tuvo que ajustar (o si
+	// otro periférico le movió el reloj), acá se ve. Debe leer 1000Hz.
+	// ledcReadFreq() mide el CANAL y devuelve 0 si el duty es 0 (core 3.3.11,
+	// esp32-hal-ledc.c:411), y en el arranque las ruedas están quietas: hay que
+	// darle un duty mínimo para que la lectura sea legible. 1/16384 son 61ns de
+	// pulso, muy por debajo del 20% que el puente H necesita para mover el motor.
+	ledcWrite(leftMotorForward, 1);
+	uint32_t realPwmFreq = ledcReadFreq(leftMotorForward);
+	ledcWrite(leftMotorForward, 0);
+	DebugSerialPrintf("[3] Motores PWM: %dHz %d-bit (max=%d) %s — real=%uHz\n",
+	                  pwm_freq, pwm_resolution, maxPWMValue, pwmOk ? "OK" : "FALLO",
+	                  realPwmFreq);
 
-  DebugSerialPrintln("[4] Inicializando I2C...");
-  Wire.begin();
-  Wire.setClock(400000);
-  i2cScan();
-  DebugSerialPrintln("[4] I2C OK");
+	DebugSerialPrintln("[4] Inicializando I2C...");
+	Wire.begin();
+	Wire.setClock(400000);
+	i2cScan();
+	DebugSerialPrintln("[4] I2C OK");
 
-  // IMPORTANTE: setHostname DEBE estar ANTES de WiFi.begin()
-  DebugSerialPrintln("[5] Inicializando WiFi...");
-  WiFi.mode(WIFI_STA);
-  String hostname = "AttaBot-" + String((uint32_t)ESP.getEfuseMac(), HEX);
-  WiFi.setHostname(hostname.c_str());
+	// IMPORTANTE: setHostname DEBE estar ANTES de WiFi.begin()
+	DebugSerialPrintln("[5] Inicializando WiFi...");
+	WiFi.mode(WIFI_STA);
+	String hostname = "AttaBot-" + String((uint32_t)ESP.getEfuseMac(), HEX);
+	WiFi.setHostname(hostname.c_str());
 
-  DebugSerialPrintf("Iniciando WiFi con hostname: %s\n", hostname.c_str());
-  WiFi.begin(ssid, password);
-  DebugSerialPrintln("[5] WiFi iniciado");
+	DebugSerialPrintf("Iniciando WiFi con hostname: %s\n", hostname.c_str());
+	WiFi.begin(ssid, password);
+	DebugSerialPrintln("[5] WiFi iniciado");
 
-  DebugSerialPrintln("[6] Inicializando LEDs...");
-  FastLED.addLeds<WS2812, ledPin, GRB>(leds, NUM_LEDS);
-  FastLED.setBrightness(maxBrightness);
-  FastLED.setMaxRefreshRate(120);
-  ledCtrl.setOff();
-  DebugSerialPrintln("[6] LEDs OK");
+	DebugSerialPrintln("[6] Inicializando LEDs...");
+	FastLED.addLeds<WS2812, ledPin, GRB>(leds, NUM_LEDS);
+	FastLED.setBrightness(maxBrightness);
+	FastLED.setMaxRefreshRate(120);
+	ledCtrl.setOff();
+	DebugSerialPrintln("[6] LEDs OK");
 
-  DebugSerialPrintln("[7] Inicializando OTA y UDP...");
-  ArduinoOTA.setHostname(hostname.c_str());
-  ArduinoOTA.begin();
+	DebugSerialPrintln("[7] Inicializando OTA y UDP...");
+	ArduinoOTA.setHostname(hostname.c_str());
+	ArduinoOTA.begin();
 
-  udp.begin(localPort);
-  DebugSerialPrintf("El servidor UDP se inició en el puerto: %u\n", localPort);
-  DebugSerialPrintln("[7] OTA y UDP OK");
+	udp.begin(localPort);
+	DebugSerialPrintf("El servidor UDP se inició en el puerto: %u\n", localPort);
+	DebugSerialPrintln("[7] OTA y UDP OK");
 
-  DebugSerialPrintln("[8] Configurando encoders...");
-  pinMode(leftEncoderC1, INPUT_PULLUP);
-  // GPIO 35 es input-only y no admite pull-up interno.
-  pinMode(leftEncoderC2, INPUT);
-                                 // (compatible con ESP32 Core 3.x)
-  pinMode(rightEncoderC1, INPUT_PULLUP);
-  pinMode(rightEncoderC2, INPUT_PULLUP);
+	DebugSerialPrintln("[8] Configurando encoders...");
+	pinMode(leftEncoderC1, INPUT_PULLUP);
+	// GPIO 35 es input-only y no admite pull-up interno.
+	pinMode(leftEncoderC2, INPUT);
+	                               // (compatible con ESP32 Core 3.x)
+	pinMode(rightEncoderC1, INPUT_PULLUP);
+	pinMode(rightEncoderC2, INPUT_PULLUP);
 
-  attachInterrupt(digitalPinToInterrupt(leftEncoderC1), LeftWheelPulses,
-                  CHANGE);
-  attachInterrupt(digitalPinToInterrupt(leftEncoderC2), LeftWheelPulses,
-                  CHANGE);
-  attachInterrupt(digitalPinToInterrupt(rightEncoderC1), RightWheelPulses,
-                  CHANGE);
-  attachInterrupt(digitalPinToInterrupt(rightEncoderC2), RightWheelPulses,
-                  CHANGE);
-  DebugSerialPrintln("[8] Encoders OK");
+	attachInterrupt(digitalPinToInterrupt(leftEncoderC1), LeftWheelPulses,
+	                CHANGE);
+	attachInterrupt(digitalPinToInterrupt(leftEncoderC2), LeftWheelPulses,
+	                CHANGE);
+	attachInterrupt(digitalPinToInterrupt(rightEncoderC1), RightWheelPulses,
+	                CHANGE);
+	attachInterrupt(digitalPinToInterrupt(rightEncoderC2), RightWheelPulses,
+	                CHANGE);
+	DebugSerialPrintln("[8] Encoders OK");
 
-  DebugSerialPrintln("[9] Configurando sensores infrarrojos...");
-  pinMode(enableLeftInfraredSensor, OUTPUT);
-  pinMode(enableRightInfraredSensor, OUTPUT);
+	DebugSerialPrintln("[9] Configurando sensores infrarrojos...");
+	pinMode(enableLeftInfraredSensor, OUTPUT);
+	pinMode(enableRightInfraredSensor, OUTPUT);
 
-  digitalWrite(enableLeftInfraredSensor, LOW);
-  digitalWrite(enableRightInfraredSensor, LOW);
+	digitalWrite(enableLeftInfraredSensor, LOW);
+	digitalWrite(enableRightInfraredSensor, LOW);
 
-  pinMode(batteryStatus, INPUT);
-  attachInterrupt(digitalPinToInterrupt(batteryStatus), LowBattery, FALLING);
-  pinMode(leftInfraredSensor, INPUT);
-  pinMode(rightInfraredSensor, INPUT);
-  attachInterrupt(digitalPinToInterrupt(leftInfraredSensor), DetectLeftObstacle,
-                  FALLING);
-  attachInterrupt(digitalPinToInterrupt(rightInfraredSensor),
-                  DetectRightObstacle, FALLING);
-  DebugSerialPrintln("[9] Sensores OK");
+	pinMode(batteryStatus, INPUT);
+	attachInterrupt(digitalPinToInterrupt(batteryStatus), LowBattery, FALLING);
+	pinMode(leftInfraredSensor, INPUT);
+	pinMode(rightInfraredSensor, INPUT);
+	attachInterrupt(digitalPinToInterrupt(leftInfraredSensor), DetectLeftObstacle,
+	                FALLING);
+	attachInterrupt(digitalPinToInterrupt(rightInfraredSensor),
+	                DetectRightObstacle, FALLING);
+	DebugSerialPrintln("[9] Sensores OK");
 
-  // IMPORTANTE: La IMU debe inicializarse ANTES que el APDS9960.
-  // Invertir este orden rompe silenciosamente la init del ICM-20948 en el bus I2C.
-  DebugSerialPrintln("[10] Inicializando IMU ICM-20948...");
-  SetupIMU();
-  if (imuAvailable) {
-    DebugSerialPrintln("[10] IMU OK");
-  } else {
-    DebugSerialPrintln("[10] IMU no disponible — continuando sin IMU");
-  }
+	// IMPORTANTE: La IMU debe inicializarse ANTES que el APDS9960.
+	// Invertir este orden rompe silenciosamente la init del ICM-20948 en el bus I2C.
+	DebugSerialPrintln("[10] Inicializando IMU ICM-20948...");
+	SetupIMU();
+	if (imuAvailable) {
+		DebugSerialPrintln("[10] IMU OK");
+	} else {
+		DebugSerialPrintln("[10] IMU no disponible — continuando sin IMU");
+	}
 
-  DebugSerialPrintln("[11] Inicializando sensor frontal APDS9960...");
-  SetupFrontSensor();
-  delay(200);
+	DebugSerialPrintln("[11] Inicializando sensor frontal APDS9960...");
+	SetupFrontSensor();
+	delay(200);
 
-  DebugSerialPrintln("\n=== SETUP COMPLETO ===\n");
+	DebugSerialPrintln("\n=== SETUP COMPLETO ===\n");
 }
