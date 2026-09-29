@@ -59,6 +59,15 @@ WHITE_PERCENTILE = 95
 UNDEREXPOSED_WHITE = 150
 # Resolución a la que se calibró la matriz de la cámara.
 CALIBRATION_RESOLUTION = (1920, 1080)
+# Lecturas fallidas seguidas de la cámara tras las que se la reabre (y cada
+# cuántas se avisa).
+CAMERA_REOPEN_AFTER_FAILS = 30
+# Cada cuánto se informa el estado de la búsqueda de robots.
+STATUS_PRINT_INTERVAL_S = 2.0
+# Cada cuánto se difunde NEIGHBOR_POSITIONS a los robots.
+NEIGHBOR_CAST_INTERVAL_S = 1.0
+# Cuánto se espera al grabador de video al cerrar.
+VIDEO_CLOSE_TIMEOUT_S = 10.0
 
 
 def runOnThread(func):
@@ -1538,35 +1547,32 @@ class Base(object):
     # =========================================================================
 
     def cameraCorrection(self, frame):
-        """
-        Desdistorsiona y recorta la imagen de la cámara.
+        """Corrige la distorsión del cuadro y lo recorta a la zona válida.
 
         Parámetros:
-        - frame (ndarray): La imagen de entrada en formato BGR.
+        - frame (ndarray): cuadro BGR de la cámara.
 
-        Returns:
-        - frame (ndarray): Imagen corregida en formato BGR.
+        Retorna:
+        - ndarray: el cuadro corregido.
         """
         x, y, w, h = self.roi
         return cv2.remap(frame, self.map1, self.map2, cv2.INTER_LINEAR)[y:y+h, x:x+w]
 
 
     def processFrame(self, frame):
-        """
-        Procesa un frame de la cámara: corrige distorsión, detecta markers ArUco
-        y actualiza currentArucoDetections.
+        """Procesa un cuadro: corrige la distorsión, detecta los marcadores y
+        actualiza currentArucoDetections.
 
-        Reemplaza processFrameColors. Ya no se procesan colores HSV ni se lanzan
-        hilos por color — la detección ArUco opera sobre el frame BGR completo.
+        En simulación las detecciones llegan hechas del feed CAM. Con depuración
+        activa muestra la ventana de depuración; la tecla q la cierra.
 
         Parámetros:
-        - frame (ndarray): Frame BGR crudo de la cámara.
+        - frame (ndarray): cuadro BGR crudo.
 
         Retorna:
-        - frame (ndarray): Frame corregido por distorsión en BGR.
+        - ndarray: el cuadro corregido.
         """
         if self.simMode:
-            # Las detecciones vienen del feed CAM (ya en mm/grados del lab)
             raw = self.simVision.snapshot()
         else:
             frame = self.cameraCorrection(frame)
@@ -1583,21 +1589,22 @@ class Base(object):
 
 
     def cameraDebug(self, frame):
-        """
-        Muestra una ventana de depuración con los markers ArUco anotados.
+        """Muestra la ventana de depuración con los marcadores anotados.
+
+        Con GUI no hace nada, porque la GUI recibe los cuadros por su señal. En
+        simulación el cuadro ya viene dibujado. Si cv2 no tiene soporte de ventanas,
+        apaga la depuración y sigue.
 
         Parámetros:
-        - frame (ndarray): Frame BGR ya corregido.
+        - frame (ndarray): cuadro BGR ya corregido.
         """
         if self.gui is not None:
-            return  # GUI recibe frames via frameSignal; no se necesita ventana separada
-        # En sim el frame ya viene anotado por SimVision (no hay markers que detectar)
+            return
         debugFrame = frame.copy() if self.simMode else self.drawArucoDebug(frame.copy())
         resized = cv2.resize(debugFrame, self.debugResolution, interpolation=cv2.INTER_AREA)
         try:
             cv2.imshow('Debug ArUco', resized)
         except cv2.error:
-            # build de cv2 sin highgui (headless): seguir sin ventana de debug
             print('⚠ cv2 sin soporte de ventanas — debug visual desactivado '
                   '(la vista queda en Webots)')
             self.debug = False
@@ -1608,16 +1615,23 @@ class Base(object):
     # =========================================================================
 
     def cameraProcessing(self):
-        """
-        Loop principal de procesamiento de cámara.
+        """Lazo principal: lee la cámara y procesa un cuadro por intervalo.
 
-        Fases:
-        1. Detección visual: busca markers ArUco hasta encontrar numRobots robots.
-        2. Setup de red: asocia IPs a robots por desplazamiento angular.
-        3. Operación: envía poses a los robots en cada frame.
+        Pasa por tres fases:
+        1. Búsqueda: espera a ver los numRobots marcadores configurados.
+        2. Identificación: asocia cada marcador con su IP, desde el JSON si están
+           declaradas, por dirección fija en simulación, o haciendo girar a los robots
+           uno por uno. Si un giro no se ve en MAX_SETUP_RETRIES cuadros se repite; el
+           margen cubre lo que tarda el robot en girar y asentarse.
+        3. Operación: arranca el video y los logs y, en cada cuadro, manda las poses y
+           graba.
 
-        El flujo es idéntico al sistema de círculos, solo cambia la fuente de
-        detección (ArUco en lugar de HSV + contornos).
+        El tiempo de cada fila de log es el de la LECTURA del cuadro, no el del final
+        del procesamiento (que varía con la cantidad de marcadores), y va con
+        milisegundos: con menos precisión varias filas caían en el mismo instante y
+        las velocidades derivadas salían escalonadas. Si la cámara falla
+        CAMERA_REOPEN_AFTER_FAILS lecturas seguidas, se reabre. Termina cuando se
+        cierra la depuración, la entrada de comandos o el grabador.
         """
         robotIP = None
         isValidFrame = True
@@ -1628,10 +1642,6 @@ class Base(object):
         lastStatusTime = time.time()
         executed = False
         setupRetries = 0
-        # Frames de gracia para ver el giro de identificación. A ~15-20 FPS los
-        # 15 de antes daban ~1s, y un TURN|90 tarda ~2s en ejecutarse y asentarse
-        # → la base declaraba timeout y reenviaba el giro antes de que el robot
-        # terminara el anterior, desincronizándose.
         MAX_SETUP_RETRIES = 60
 
         failCount = 0
@@ -1641,17 +1651,13 @@ class Base(object):
                 ret, frame = self.simVision.read()
             else:
                 ret, frame = self.camera.read()
-            # Sello de tiempo del FRAME, no del final del procesamiento: la
-            # detección ArUco tarda distinto en cada frame (según cuántos
-            # markers vea), así que timestampear después metía esa varianza
-            # dentro del Δt entre filas del log.
             frameTime = time.time()
 
             if not ret or frame is None:
                 failCount += 1
-                if failCount % 30 == 1:
+                if failCount % CAMERA_REOPEN_AFTER_FAILS == 1:
                     print(f"[CAM] Fallo de lectura (#{failCount}), reintentando...")
-                if failCount >= 30:
+                if failCount >= CAMERA_REOPEN_AFTER_FAILS:
                     print("[CAM] Reabriendo cámara...")
                     self.camera.release()
                     self.camera = cv2.VideoCapture(self.cameraIndex, self.cameraBackend)
@@ -1674,7 +1680,7 @@ class Base(object):
             if len(foundRobots) < self.numRobots:
                 foundRobots, _ = self.searchRobotsAruco(self.robotsConfig)
 
-                if time.time() - lastStatusTime >= 2.0:
+                if time.time() - lastStatusTime >= STATUS_PRINT_INTERVAL_S:
                     lastStatusTime = time.time()
                     visible = list(self.currentArucoDetections.keys())
                     print(f"[Búsqueda] Robots detectados: {sorted(foundRobots)} / "
@@ -1684,18 +1690,12 @@ class Base(object):
                 if len(foundRobots) == self.numRobots:
                     print(f"[Búsqueda] Todos los robots encontrados: {sorted(foundRobots)}")
                     if self.simMode:
-                        # Identidad determinista en sim: id → 127.0.0.1:(6060+id).
-                        # No hace falta el giro de identificación ni el broadcast.
                         self.processFoundRobots(foundRobots)
                         self.assignSimAddresses(configuredRobots)
                         robotsIPs = []
                     else:
                         robotsIPs = self.searchRobotsUdp()
                         self.processFoundRobots(foundRobots)
-                        # Si el JSON declara la IP de cada marker, la identidad ya
-                        # está dada y el giro de identificación sobra. Además de
-                        # ahorrar tiempo, evita que un robot que gira mal quede
-                        # asociado al marker equivocado (o no se asocie nunca).
                         if self.assignConfiguredAddresses(foundRobots, configuredRobots):
                             robotsIPs = []
 
@@ -1714,18 +1714,11 @@ class Base(object):
                 if not executed:
                     executed, resultsFrame = self.initializeVideoAndLogging(frame.shape[:2])
                     if not executed:
-                        # initializeVideoAndLogging falló — reintentar en el próximo frame
                         continue
 
-                # 3 decimales (ms). Con 1 decimal el redondeo era más grueso que
-                # el período de frame (~33-66ms): varias filas caían en el mismo
-                # instante y otras saltaban 0.1s, así que cualquier Δt derivado
-                # del log (velocidad, tiempo entre eventos) salía escalonado o
-                # dividía por cero. Los consumidores (analyze_logs, scan_logs,
-                # turn_check) leen con float(), así que aceptan ambos formatos.
                 timeLog = round(frameTime - self.startTime, 3)
                 processingStart = time.time()
-                if time.time() - lastStatusTime >= 2.0:
+                if time.time() - lastStatusTime >= STATUS_PRINT_INTERVAL_S:
                     lastStatusTime = time.time()
                 self.sendPositions(resultsFrame, timeLog)
                 self.addFrame(frame, resultsFrame, timeLog)
@@ -1737,12 +1730,17 @@ class Base(object):
     # =========================================================================
 
     def sendPositions(self, resultsFrame, timeLog):
-        """
-        Envía las posiciones de los robots y actualiza el registro de posiciones.
+        """Manda a cada robot su pose, si se movió, y la registra.
+
+        Solo manda POSE cuando el robot se movió lo suficiente (Robot.getDisplacement).
+        Con telemetry_port configurado, espeja la misma pose a localhost; si nadie
+        escucha, el datagrama se pierde sin afectar la corrida. Cada
+        NEIGHBOR_CAST_INTERVAL_S difunde NEIGHBOR_POSITIONS con las posiciones de
+        todos, que los robots usan para dispersarse y para repartirse los slots de MEET.
 
         Parámetros:
-        - resultsFrame (ndarray): Frame de resultados donde se dibuja la posición.
-        - timeLog (float): Tiempo actual desde el inicio.
+        - resultsFrame (ndarray): mapa de cobertura donde se pinta el recorrido.
+        - timeLog (float): segundos desde el inicio de la corrida.
         """
         for robot in self.robots.values():
             displacement = robot.getDisplacement()
@@ -1754,8 +1752,6 @@ class Base(object):
                 self.sendInstruction(robot.IP, [instruction], False)
 
                 if self.telemetrySock:
-                    # Mismo dato, gramática del lab, a localhost. Si nadie
-                    # escucha el datagrama se descarta: no debe afectar la corrida.
                     try:
                         self.telemetrySock.sendto(
                             f'{robot.id}.{instruction}'.encode(),
@@ -1767,10 +1763,8 @@ class Base(object):
                                     robot.previousPose, displacement, robot)
         self._drawLegend(resultsFrame)
 
-        # NEIGHBOR_POSITIONS a 1 Hz: cada robot conoce dónde están los demás
-        # (insumo de dispersión y flocking; los firmware sin soporte lo ignoran)
         now = time.time()
-        if now - self._lastNeighborCast >= 1.0:
+        if now - self._lastNeighborCast >= NEIGHBOR_CAST_INTERVAL_S:
             self._lastNeighborCast = now
             items = []
             for robot in self.robots.values():
@@ -1785,14 +1779,17 @@ class Base(object):
 
 
     def initializeVideoAndLogging(self, resolution):
-        """
-        Inicializa el proceso de grabación de video y el registro de posiciones.
+        """Arranca la grabación, los logs y los hilos de entrada.
+
+        Prepara el mapa de cobertura (una grilla de celdas de cellSizeMm), arranca el
+        hilo grabador, crea los logs de posiciones y de tiempos, registra la pose
+        inicial de cada robot y arranca la lectura de comandos y de UDP.
 
         Parámetros:
-        - resolution (tuple): (alto, ancho) del frame.
+        - resolution (tuple): (alto, ancho) del cuadro.
 
-        Returns:
-        - tuple: (True, resultsFrame)
+        Retorna:
+        - tuple: (True, mapa de cobertura).
         """
         h, w = resolution
         resultsFrame = np.full((h, w, 3), (255, 255, 255), dtype=np.uint8)
@@ -1802,7 +1799,6 @@ class Base(object):
         grid_w = (w + self.cellPx - 1) // self.cellPx
         self.coverageGrid = np.full((grid_h, grid_w), -1, dtype=np.int8)
 
-        # Dibujar líneas de grilla tenues para visualizar la cuadrícula vacía
         for gx in range(0, w, self.cellPx):
             cv2.line(resultsFrame, (gx, 0), (gx, h - 1), (220, 220, 220), 1)
         for gy in range(0, h, self.cellPx):
@@ -1836,15 +1832,27 @@ class Base(object):
 
 
     def _robotColor(self, robot_id):
-        """Retorna el color BGR asignado al robot según su ID."""
+        """Devuelve el color BGR de un robot en el mapa.
+
+        Parámetros:
+        - robot_id (str): ID del robot.
+
+        Retorna:
+        - tuple: color BGR.
+        """
         return _ROBOT_COLORS_BGR[int(robot_id) % len(_ROBOT_COLORS_BGR)]
 
     def _paintCoverage(self, resultsFrame, robot_id, x_mm, y_mm):
-        """
-        Marca la celda de la grilla de cobertura que corresponde a (x_mm, y_mm)
-        y la pinta con el color del robot. Si la celda ya pertenece a este robot,
-        no hace nada (evita redibujados innecesarios).
-        Coordenadas fuera de la grilla se ignoran silenciosamente.
+        """Pinta en el mapa de cobertura la celda donde está el robot.
+
+        Si la celda ya es de ese robot no redibuja; lo que cae fuera de la grilla se
+        ignora.
+
+        Parámetros:
+        - resultsFrame (ndarray): mapa de cobertura.
+        - robot_id (str): ID del robot.
+        - x_mm (float): posición x, en mm.
+        - y_mm (float): posición y, en mm.
         """
         if self.coverageGrid is None:
             return
@@ -1865,7 +1873,12 @@ class Base(object):
         cv2.rectangle(resultsFrame, (px0, py0), (px1 - 1, py1 - 1), (180, 180, 180), 1)
 
     def _drawLegend(self, resultsFrame):
-        """Dibuja la leyenda de colores por robot en la esquina superior derecha del mapa."""
+        """Dibuja la leyenda de colores por robot en la esquina superior derecha
+        del mapa.
+
+        Parámetros:
+        - resultsFrame (ndarray): mapa de cobertura.
+        """
         patch, gap, margin = 18, 4, 8
         x0 = resultsFrame.shape[1] - 130
         y0 = margin
@@ -1880,19 +1893,17 @@ class Base(object):
 
 
     def cleanup(self):
-        """
-        Libera los recursos utilizados por la cámara y cierra las ventanas de OpenCV.
+        """Libera la cámara, cierra el video y las ventanas de OpenCV.
+
+        Pone el fin de la cola al final, así el grabador termina de escribir lo
+        pendiente antes de cerrar el archivo, y lo espera hasta VIDEO_CLOSE_TIMEOUT_S.
         """
         if self.camera is not None:
             self.camera.release()
 
         if self.frameQueue is not None:
-            # El centinela va al final de la cola: el grabador termina de escribir
-            # lo que quede pendiente y recién ahí suelta el archivo. Antes se
-            # drenaba la cola después de encolarlo, con lo que el drenaje podía
-            # comerse el propio centinela y dejar el .avi sin cerrar.
             self.frameQueue.put(None)
-            self.videoThread.join(timeout=10.0)
+            self.videoThread.join(timeout=VIDEO_CLOSE_TIMEOUT_S)
             if self.videoThread.is_alive():
                 print('⚠ el grabador de video no terminó en 10s — '
                       'el .avi puede quedar truncado')
@@ -1900,30 +1911,24 @@ class Base(object):
         try:
             cv2.destroyAllWindows()
         except cv2.error:
-            pass   # build de cv2 sin highgui (headless) — no hay ventanas que cerrar
+            pass
 
 
     def addFrame(self, frame, resultsFrame, timeLog):
-        """
-        Agrega un fotograma y el frame de resultados a la cola de procesamiento.
+        """Encola el cuadro y el mapa para el video y los manda a la GUI.
+
+        Imprime sobre el cuadro el tiempo de la corrida, con un decimal para que se
+        pueda leer en el video. El mapa se copia porque se sigue pintando encima
+        cuadro a cuadro y el grabador, que corre en un hilo, lo codifica después; el
+        cuadro de la cámara es nuevo en cada vuelta y no hace falta copiarlo.
 
         Parámetros:
-        - frame (ndarray): Frame actual de la cámara.
-        - resultsFrame (ndarray): Frame de resultados.
-        - timeLog (float): Tiempo transcurrido en segundos.
+        - frame (ndarray): cuadro de la cámara.
+        - resultsFrame (ndarray): mapa de cobertura.
+        - timeLog (float): segundos desde el inicio de la corrida.
         """
-        # 1 decimal en el overlay a propósito: el CSV lleva ms, pero en el video
-        # un número que cambia en la 3a cifra cada frame no se puede leer.
         cv2.putText(frame, f'Time: {timeLog:.1f} s', (2, 26),
                     cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 200, 200), 1, cv2.LINE_AA)
-        # El grabador ya no es un proceso, así que no recibe una copia implícita
-        # por pickle: comparte memoria con este loop. `resultsFrame` es el ÚNICO
-        # que se muta en el sitio (el mapa de cobertura se va pintando encima
-        # frame a frame), así que hay que congelarlo o el video mostraría la
-        # cobertura del momento de codificar, no la del cuadro. `frame` es un
-        # arreglo nuevo en cada iteración y no hace falta copiarlo.
-        # La copia se comparte con la GUI: _npToPixmap convierte y copia de
-        # inmediato, nunca se queda con el arreglo.
         mapSnapshot = resultsFrame.copy()
         if self.gui is not None:
             self.gui.frameSignal.emit(frame.copy(), mapSnapshot)
@@ -1936,20 +1941,20 @@ class Base(object):
     # =========================================================================
 
     def _openCsvLog(self, path, header):
-        """
-        Abre un CSV de log, escribe su cabecera y deja el handle vivo.
+        """Abre un CSV de log, le escribe la cabecera y deja el archivo abierto.
 
-        Los tres logs se escriben fila a fila desde el loop de cámara o desde el
-        hilo de UDP, y abrir y cerrar el archivo en cada fila costaba 25µs contra
-        los 5µs de escribir sobre un handle ya abierto: con 10 robots eran 0.25ms
-        de cada ventana de 50ms gastados en syscalls.
+        Los logs se escriben fila a fila, y abrir y cerrar el archivo en cada fila
+        costaba varias veces más que escribir. Cada fila se vuelca al sistema
+        operativo, así una corrida interrumpida conserva todo lo registrado. Los
+        archivos no se cierran en cleanup porque el hilo de UDP puede seguir
+        escribiendo; los cierra el sistema al terminar.
 
-        Se hace flush() por fila para que la durabilidad no cambie — igual que
-        antes, los datos quedan en manos del sistema operativo apenas se escriben
-        y una corrida interrumpida conserva todo lo logueado hasta ese instante.
-        Por eso tampoco se cierran los handles en cleanup(): no habría nada que
-        salvar, y el hilo de UDP sigue vivo y podría escribir sobre un archivo ya
-        cerrado. Los cierra el sistema al terminar el proceso.
+        Parámetros:
+        - path (str): ruta del archivo.
+        - header (list): nombres de las columnas.
+
+        Retorna:
+        - tuple: (archivo, escritor csv).
         """
         f = open(path, 'w', newline='')
         writer = csv.writer(f)
@@ -1959,7 +1964,11 @@ class Base(object):
 
 
     def createTimeLog(self):
-        """Crea un archivo CSV de registro de tiempos de procesamiento."""
+        """Crea el log de tiempos de procesamiento (Logs/Time_Log_*.csv).
+
+        La fila k corresponde al cuadro k del video, así que es el mapa exacto entre
+        cuadro y tiempo de la corrida.
+        """
         currentTime = datetime.now().strftime(r'%d-%m_%H-%M')
         logName = f'Time_Log_{currentTime}_Robots_{self.numRobots}.csv'
         os.makedirs('Logs', exist_ok=True)
@@ -1969,19 +1978,25 @@ class Base(object):
 
 
     def addTimeLog(self, timeLog, processingTime):
-        """Agrega una entrada al registro de tiempo de procesamiento."""
+        """Agrega una fila al log de tiempos.
+
+        Parámetros:
+        - timeLog (float): segundos desde el inicio de la corrida.
+        - processingTime (float): lo que tardó el procesamiento del cuadro, en s.
+        """
         self._timeLogWriter.writerow([timeLog, processingTime])
         self._timeLogFile.flush()
 
 
     def createPositionLog(self):
-        """Crea un archivo CSV de registro de posiciones de robots."""
+        """Crea el log de posiciones de los robots.
+
+        Las columnas ekf_* van al final para que los lectores de logs viejos, que leen
+        por nombre de columna, sigan funcionando.
+        """
         currentTime = datetime.now().strftime(r'%d-%m_%H-%M')
         logName = f'Position_Log_{self.logTag}{currentTime}_Robots_{self.numRobots}.csv'
         self.pathPositionLogs = os.path.join(self.pathPositionLogs, logName)
-        # Las columnas ekf_* van al final para no mover las que ya existen:
-        # analyze_logs.py lee con DictReader, así que agregar al final es
-        # compatible con los logs viejos (que simplemente no las traen).
         header = ['time', 'idrobot', 'robot', 'x', 'y', 'angle',
                   'linearDisplacement', 'angularDisplacement',
                   'ekf_x', 'ekf_y', 'ekf_angle', 'ekf_age_ms']
@@ -1990,14 +2005,20 @@ class Base(object):
 
 
     def addPositionLog(self, timeLog, id, name, position, displacement, robot=None):
-        """
-        Agrega una entrada al registro de posiciones de los robots.
+        """Agrega una fila al log de posiciones.
 
-        Si se pasa `robot`, se anexa su última pose de EKF (telemetría pasiva) y
-        la antigüedad de esa muestra en ms. Con la pose de cámara y la del EKF en
-        la misma fila, el error del EKF es una resta de columnas. `ekf_age_ms`
-        importa para no comparar contra una muestra vieja: el EKF llega a 2Hz y
-        el log se escribe por frame, así que valores de ~0-500ms son normales.
+        Si se pasa el robot, agrega su última pose del EKF y la antigüedad de esa
+        muestra: con la pose de la cámara y la del EKF en la misma fila, el error del
+        EKF es una resta de columnas. El EKF llega a 2 Hz y el log se escribe por
+        cuadro, así que antigüedades de hasta unos 500 ms son normales.
+
+        Parámetros:
+        - timeLog (float): segundos desde el inicio de la corrida.
+        - id (str): ID del robot.
+        - name (str): nombre del robot.
+        - position (tuple): (x, y, ángulo).
+        - displacement (tuple): (desplazamiento_mm, giro_grados).
+        - robot (Robot): el robot, para agregar su pose del EKF.
         """
         row = [timeLog, id, name, *position, *displacement]
         if robot is not None and robot.ekfPose is not None:
@@ -2010,7 +2031,7 @@ class Base(object):
 
 
     def createConcoleLog(self):
-        """Crea un archivo CSV de registro de mensajes UDP recibidos."""
+        """Crea el log de consola: los mensajes UDP recibidos y los comandos enviados."""
         currentTime = datetime.now().strftime(r'%d-%m_%H-%M')
         logName = f'Console_Log_{self.logTag}{currentTime}_Robots_{self.numRobots}.csv'
         self.pathConsolelog = os.path.join(self.pathConsolelog, logName)
@@ -2020,36 +2041,35 @@ class Base(object):
 
 
     def addConcoleLog(self, timeLog, id, name, message):
-        """Agrega una entrada al registro de la consola UDP."""
+        """Agrega una fila al log de consola; es seguro llamarla desde varios hilos.
+
+        Parámetros:
+        - timeLog (float): segundos desde el inicio de la corrida.
+        - id (str): ID del robot, o -1.
+        - name (str): nombre del robot o de quien escribe.
+        - message (str): el mensaje.
+        """
         with self._consoleLogLock:
             self._consoleLogWriter.writerow([timeLog, id, name, message])
             self._consoleLogFile.flush()
 
 
     def logCommand(self, dest, instruction):
-        """
-        Registra en el ConsoleLog un comando que la Base ENVÍA.
+        """Registra en el log de consola un comando que la Base ENVÍA.
 
-        Hasta ahora el log solo tenía lo que decían los robots, así que las fases
-        de una corrida había que inferirlas: analyze_logs deduce el arranque del
-        MEET por el primer REQUEST_POSITION, porque durante el random walk el
-        robot nunca pide su pose. El proxy funciona, pero con el comando en el
-        log la fase se SABE en vez de deducirse, y encima queda registrado qué se
-        mandó y a quién — hoy eso solo vive en la terminal del operador.
-
-        Las filas llevan el prefijo `CMD|`, que ningún consumidor existente mira:
-        analyze_logs filtra por `CHECK_OBSTACLE`, por 'soy líder' y por
-        `REQUEST_POSITION` exacto, y scan_logs por patrones de texto del robot.
-        Así los logs nuevos se siguen leyendo con el código de siempre.
+        Con el comando en el log, las fases de una corrida se saben en vez de
+        deducirse, y queda registrado qué se mandó y a quién. Las filas llevan el
+        prefijo CMD|, que los analizadores de logs existentes ignoran. No se registra
+        la telemetría de alta frecuencia (_NO_LOG_CMD) ni nada antes de que arranque
+        la corrida.
 
         Parámetros:
-        - dest (str): IP del robot destino, o 'BROADCAST'. Si no corresponde a
-          ningún robot conocido la fila va con idrobot -1, igual que hace
-          readUdpConnection con los peers que no reconoce.
-        - instruction (str): el comando tal cual salió por el socket.
+        - dest (str): IP del robot destino, o 'BROADCAST'; si no es de un robot
+          conocido, la fila va con ID -1.
+        - instruction (str): el comando tal como salió por el socket.
         """
         if self._consoleLogWriter is None:
-            return      # la corrida todavía no arrancó: no hay log ni startTime
+            return
         if instruction.split('|')[0] in _NO_LOG_CMD:
             return
         robot = next((r for r in self.robots.values() if r.IP == dest), None)
