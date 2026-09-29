@@ -68,6 +68,19 @@ STATUS_PRINT_INTERVAL_S = 2.0
 NEIGHBOR_CAST_INTERVAL_S = 1.0
 # Cuánto se espera al grabador de video al cerrar.
 VIDEO_CLOSE_TIMEOUT_S = 10.0
+# Red: espera entre broadcasts de descubrimiento y cada cuánto se avisa un
+# envío fallido o la pose del líder.
+UDP_DISCOVERY_TIMEOUT_S = 2.0
+SEND_ERROR_LOG_INTERVAL_S = 2.0
+LEADER_LOG_INTERVAL_S = 3.0
+# Espera de una detección buena para contestar REQUEST_POSITION: cada cuánto se
+# mira, y a partir de qué espera se informa el titileo.
+POSE_WAIT_POLL_S = 0.02
+FLICKER_REPORT_S = 0.03
+# Congregación y formaciones: espaciado por defecto y margen a las paredes con
+# que se validan los slots.
+FORMATION_DEFAULT_SPACING_MM = 300.0
+SLOT_WALL_MARGIN_MM = 250.0
 
 
 def runOnThread(func):
@@ -2083,17 +2096,19 @@ class Base(object):
     # =========================================================================
 
     def searchRobotsUdp(self):
-        """
-        Busca robots en la red mediante transmisión UDP.
+        """Busca los robots en la red con CONFIG|START por broadcast.
+
+        Repite el broadcast cada UDP_DISCOVERY_TIMEOUT_S hasta que respondan numRobots
+        robots distintos. CONFIG|START además les dice a los robots cuál es la Base.
 
         Retorna:
-        - list: Lista de IPs de robots encontrados.
+        - list: IPs de los robots que respondieron.
         """
         instruction = [f'CONFIG|START|{self.broadcastIP}']
         self.sendInstructionBroadcast(instruction)
         robotsIPs = set()
 
-        self.sock.settimeout(2.0)
+        self.sock.settimeout(UDP_DISCOVERY_TIMEOUT_S)
         while len(robotsIPs) < self.numRobots:
             try:
                 data, addr = self.sock.recvfrom(1024)
@@ -2111,9 +2126,14 @@ class Base(object):
 
 
     def _robotAddr(self, ip):
-        """
-        Traduce la dirección de un robot a tupla (host, puerto).
-        Acepta 'ip' (lab: puerto común) o 'ip:puerto' (sim: puerto por robot).
+        """Traduce la dirección de un robot a (host, puerto).
+
+        Parámetros:
+        - ip (str): 'ip' en el laboratorio (puerto común) o 'ip:puerto' en simulación
+          (un puerto por robot).
+
+        Retorna:
+        - tuple: (host, puerto).
         """
         if ':' in ip:
             host, port = ip.rsplit(':', 1)
@@ -2122,9 +2142,14 @@ class Base(object):
 
 
     def sendInstructionBroadcast(self, instructions):
-        """Envía instrucciones a todos los robots por broadcast."""
+        """Manda instrucciones a todos los robots y las registra.
+
+        En simulación no hay broadcast en localhost, así que se manda a cada robot.
+
+        Parámetros:
+        - instructions (list): instrucciones a mandar.
+        """
         if self.simMode:
-            # En localhost no hay broadcast: se emula enviando a cada robot
             for instruction in instructions:
                 for robot in self.robots.values():
                     if robot.IP:
@@ -2139,50 +2164,53 @@ class Base(object):
 
 
     def sendInstruction(self, ip, instructions, printing):
-        """
-        Envía instrucciones a un robot específico por IP (o 'ip:puerto' en sim).
+        """Manda instrucciones a un robot y las registra.
 
-        Es SÍNCRONO. Antes cada llamada arrancaba un hilo, y con el loop de
-        posiciones mandando una POSE por robot por cuadro eso eran 80-200 hilos
-        por segundo, a 109µs cada uno, para un sendto de 30 bytes por UDP que no
-        bloquea. El orden de llegada no era el motivo: medido, 400 envíos
-        consecutivos llegaban los 400 en orden con hilos y sin ellos.
-
-        Lo único que el hilo aportaba de verdad era aislar al llamador de un
-        OSError — robot apagado, interfaz caída —, y eso no es hipotético: sin
-        aislamiento, un envío fallido dentro de sendPositions se lleva puesto el
-        loop de cámara y termina la corrida. De eso se encarga ahora el except de
-        acá, que además deja un mensaje legible en vez del traceback de un hilo
-        muerto.
+        Es síncrono: un sendto por UDP no bloquea, y un hilo por envío era carísimo
+        con una POSE por robot por cuadro. Un error de envío (robot apagado,
+        interfaz caída) se atrapa acá, para que no termine la corrida desde el lazo de
+        posiciones, y se avisa a lo sumo cada SEND_ERROR_LOG_INTERVAL_S.
 
         Parámetros:
-        - ip (str): Dirección IP del robot.
-        - instructions (list): Lista de instrucciones a enviar.
-        - printing (bool): Si True, imprime confirmación en consola.
+        - ip (str): IP del robot ('ip:puerto' en simulación).
+        - instructions (list): instrucciones a mandar.
+        - printing (bool): si True, informa cada envío con el nombre del robot.
         """
         try:
             for instruction in instructions:
                 self.sock.sendto(instruction.encode(), self._robotAddr(ip))
                 self.logCommand(ip, instruction)
                 if printing:
-                    # El barrido para resolver el nombre estaba fuera del if y se
-                    # descartaba: el loop de posiciones manda con printing=False.
                     name = next((robot.name for robot in self.robots.values()
                                  if robot.IP == ip), ip)
                     self.log(f'Mensaje enviado a {name}: {instruction}')
         except OSError as e:
-            # Un robot caído se reintenta a la cadencia del loop de posiciones,
-            # así que sin throttle esto son ~20 líneas por segundo por robot.
             now = time.time()
-            if now - self._lastSendErrorLog >= 2.0:
+            if now - self._lastSendErrorLog >= SEND_ERROR_LOG_INTERVAL_S:
                 self._lastSendErrorLog = now
                 self.log(f'⚠ no se pudo enviar a {ip}: {e} [log 1/2s]')
 
 
     @runOnThread
     def readUdpConnection(self):
-        """
-        Escucha y procesa mensajes recibidos a través de la conexión UDP.
+        """Escucha los mensajes de los robots y los atiende (corre en un hilo).
+
+        Registra cada mensaje en el log de consola, con milisegundos para poder
+        ordenarlo contra el log de posiciones. En simulación todos los robots
+        comparten 127.0.0.1 y se los distingue por el puerto de origen. Según el
+        mensaje:
+        - REQUEST_POSITION: contesta la pose (sendPositionToRobot).
+        - LEADER_POSITION: registra la pose del líder (se informa a lo sumo cada
+          LEADER_LOG_INTERVAL_S). En simulación además la retransmite a los demás
+          robots, porque en localhost no hay broadcast entre robots.
+        - EKF_POSE: guarda la pose del EKF del robot para el log de posiciones; es
+          telemetría pasiva, no se actúa sobre ella.
+        - STATUS: guarda la respuesta a GET_STATUS campo por campo, para la GUI.
+        - COLOR_QUERY (solo simulación): se lo pasa al supervisor de Webots, que
+          conoce los colores del mundo y le contesta al robot.
+        - CHECK_OBSTACLE: se ignora (es entre robots).
+        - Cualquier otro: se muestra.
+        Si hay una calibración en curso para ese robot, también le pasa el mensaje.
         """
         self.createConcoleLog()
         self.sock.settimeout(None)
@@ -2190,15 +2218,10 @@ class Base(object):
         while True:
             data, addr = self.sock.recvfrom(1024)
             ip = addr[0]
-            # En sim todos los robots comparten 127.0.0.1 — la identidad la da
-            # el puerto de origen (cada controller tiene el suyo)
             peer = f'{addr[0]}:{addr[1]}' if self.simMode else ip
 
             if self.simMode or ip != self.baseIP:
                 message = data.decode()
-                # Misma resolución que el PositionLog: analyze_logs cruza ambos
-                # por ventana de tiempo y con 0.1s no se podía ordenar el orden
-                # real de dos mensajes del mismo décimo de segundo.
                 timeLog = round(time.time() - self.startTime, 3)
 
                 robotFound = False
@@ -2222,10 +2245,6 @@ class Base(object):
                 if command == 'REQUEST_POSITION':
                     if robotFound:
                         self.sendPositionToRobot(peer, id)
-                    # El firmware manda 'REQUEST_POSITION' pelado (estados.ino).
-                    # Acá se parseaba además un 'REQUEST_POSITION|BUG2|...' que
-                    # ningún firmware emite desde que se borró ese algoritmo:
-                    # era una rama que no podía ejecutarse nunca.
                     self.log(f'Solicitud de posición de {name}')
 
                 elif command == 'LEADER_POSITION':
@@ -2233,27 +2252,17 @@ class Base(object):
                         leaderID = parts[1]
                         leaderX, leaderY, leaderAngle = float(parts[2]), float(parts[3]), float(parts[4])
                         self.updateRobotPosition(leaderID, leaderX, leaderY, leaderAngle)
-                        # El líder difunde a ~4Hz (×2) → loguear cada frame inunda
-                        # la terminal. Throttle a 1/3s (la pose igual queda en el
-                        # PositionLog completo).
                         now = time.time()
-                        if now - getattr(self, '_lastLeaderLogTime', 0) >= 3.0:
+                        if now - getattr(self, '_lastLeaderLogTime', 0) >= LEADER_LOG_INTERVAL_S:
                             self._lastLeaderLogTime = now
                             self.log(f'Líder {leaderID} @ ({leaderX:.0f},{leaderY:.0f}) '
                                      f'{leaderAngle:.0f}° [log 1/3s]')
                         if self.simMode:
-                            # En el lab esto viaja por broadcast WiFi robot→robots;
-                            # en localhost la base lo retransmite a los seguidores
                             for robot in self.robots.values():
                                 if robot.id != leaderID and robot.IP:
                                     self.sendInstruction(robot.IP, [message], False)
 
                 elif command == 'EKF_POSE':
-                    # Telemetría pasiva del EKF del firmware (2Hz). No se
-                    # reenvía ni se actúa sobre ella: se guarda para que
-                    # addPositionLog la escriba junto a la pose de ArUco del
-                    # mismo instante. Así una corrida normal deja los datos para
-                    # medir la deriva del EKF sin dejarlo controlar nada.
                     if robotFound and len(parts) >= 4:
                         try:
                             self.robots[id].ekfPose = (float(parts[1]),
@@ -2264,10 +2273,6 @@ class Base(object):
                             pass
 
                 elif command == 'STATUS':
-                    # Respuesta a GET_STATUS: campos 'clave:valor' separados por
-                    # '|'. Se guardan crudos en el robot para que la GUI arme su
-                    # panel sin volver a parsear. Antes esta respuesta caía al log
-                    # como una línea de 300 caracteres que había que leer a ojo.
                     if robotFound:
                         estado = {}
                         for campo in parts[1:]:
@@ -2278,8 +2283,6 @@ class Base(object):
                         self.robots[id].statusStamp = time.time()
 
                 elif command == 'COLOR_QUERY' and self.simMode:
-                    # APDS virtual: el supervisor de Webots conoce los colores
-                    # del mundo y responde COLOR_RESPONSE directo al robot
                     if robotFound:
                         self.simVision.sendControl(f'COLOR_QUERY.{id}')
 
@@ -2292,8 +2295,15 @@ class Base(object):
 
     @runOnThread
     def sendPositionToRobot(self, robotIP, robotID):
-        """
-        Envía la posición actual de un robot específico vía UDP.
+        """Contesta un REQUEST_POSITION con la pose del robot (corre en un hilo).
+
+        La detección de un solo cuadro puede fallar (el ArUco titila en ciertas zonas
+        por reflejos o sombras), y no contestar le cuesta al robot todo su timeout.
+        Por eso se espera hasta poseWaitTimeout a la próxima detección buena,
+        mirando cada POSE_WAIT_POLL_S, y se contesta con una pose real, no
+        interpolada. Si igual no hay detección no se contesta y el robot reintenta.
+        Cuando la pose se recupera tras más de FLICKER_REPORT_S de espera se informa,
+        para poder medir qué tan seguido titila el marcador.
 
         Parámetros:
         - robotIP (str): IP del robot.
@@ -2305,22 +2315,11 @@ class Base(object):
 
         robot = self.robots[robotID]
 
-        # Reintento corto en vez de rendirse en el primer frame malo.
-        #
-        # getPose() mira SOLO la detección del frame actual, y el ArUco titila
-        # según la posición en la arena (reflejo especular del acrílico, zonas de
-        # sombra). Antes, un único frame sin detección justo cuando llegaba el
-        # pedido hacía que la base no contestara nada, y el robot se comía el
-        # timeout completo del firmware (5s) + 500ms de espera antes de reintentar.
-        # O sea que un titileo de 30ms costaba 5.5s de inmovilidad: es la causa de
-        # los robots que "quedan estáticos" en ciertas zonas (2026-07-29).
-        # Acá se espera a la próxima detección buena, que suele llegar en 1-3
-        # frames, y se responde con una pose REAL — no interpolada.
         deadline = time.time() + self.poseWaitTimeout
         started = time.time()
         x, y, angle = robot.getPose()
         while x == -1 and time.time() < deadline:
-            time.sleep(0.02)
+            time.sleep(POSE_WAIT_POLL_S)
             x, y, angle = robot.getPose()
 
         waited = time.time() - started
@@ -2332,10 +2331,7 @@ class Base(object):
 
         message = f'POSITION_RESPONSE|{x}|{y}|{angle}'
         self.sendInstruction(robotIP, [message], False)
-        # El titileo recuperado se loguea para poder medirlo después: si esto
-        # aparece seguido, el problema de iluminación/reflejo es real y vale
-        # atacarlo en el montaje, no solo tolerarlo acá.
-        recovered = f' (recuperada tras {waited * 1000:.0f}ms de titileo)' if waited > 0.03 else ''
+        recovered = f' (recuperada tras {waited * 1000:.0f}ms de titileo)' if waited > FLICKER_REPORT_S else ''
         self.log(f'Posición enviada a {robot.name}: x={x}, y={y}, '
                  f'angle={angle}{recovered}')
 
@@ -2344,20 +2340,20 @@ class Base(object):
     # CONGREGACIÓN Y NAVEGACIÓN GLOBAL
     # =========================================================================
 
-    def startCongregation(self, leaderID, spacing=300.0):
-        """
-        Inicia congregación con un líder designado (anillo de estacionamiento).
+    def startCongregation(self, leaderID, spacing=FORMATION_DEFAULT_SPACING_MM):
+        """Inicia una congregación alrededor de un robot líder (BASE.CONGREGATION).
 
-        Endurecida (2026-07): la Base asigna los slots del anillo (2π·idx/n, el
-        mismo fan que calcula el firmware) con la misma lógica wall-safe +
-        anti-cruce que startFormation circulo, en vez del orden por ID ciego a
-        paredes:
-          - valida que TODOS los slots caen dentro del área visible (inset), y
-            aborta pidiendo centrar el líder si el anillo no cabe;
-          - asigna el slot por bearing del follower alrededor del líder, así el
-            robot que ya está a la derecha recibe el slot derecho (mínimo cruce).
-        Cambio solo en la Base: el firmware sigue calculando 2π·idx/n para cada
-        idx, no requiere reflasheo.
+        El radio del anillo crece con la cantidad de seguidores para que quepan, con
+        un mínimo de spacing. Cada seguidor recibe el slot libre más cercano a donde
+        está (asignación sin cruces), sobre el mismo reparto 2π·idx/n que calcula el
+        firmware; el ajuste contra las paredes lo hace cada robot, que conoce la arena.
+        Si el anillo nominal roza los bordes solo se avisa, porque el firmware corrige
+        el slot. Nota: ese aviso compara contra cameraResolution × mmPixel, que es la
+        escala del mapa de pantalla y no la arena; startFormation ya usa arenaMm.
+
+        Parámetros:
+        - leaderID (str): ID del robot líder.
+        - spacing (float): radio mínimo del anillo, en mm.
         """
         if leaderID not in self.robots:
             print(f"Error: Robot líder {leaderID} no encontrado")
@@ -2370,39 +2366,24 @@ class Base(object):
         followers = sorted([rid for rid in self.robots if rid != leaderID])
         n = len(followers)
 
-        # Escalar el anillo con N para que los robots no se solapen: cada slot
-        # necesita ~MIN_ARC de arco (huella del robot + margen). Para pocos
-        # seguidores (≤7) domina el 300mm por defecto; recién con enjambres
-        # grandes (10 robots → r≈358mm) el anillo crece. Genérico lab+sim.
         MIN_ARC = 200.0
         if n > 1:
             spacing = max(spacing, n * MIN_ARC / (2 * math.pi))
 
-        # Slot del anillo idx → posición absoluta (mismo 2π·idx/n del firmware)
         def slotPos(idx):
+            """Posición absoluta del slot idx del anillo, en mm."""
             ang = 2 * math.pi * idx / max(1, n)
             return lx + spacing * math.cos(ang), ly + spacing * math.sin(ang)
 
-        # Validar que el anillo cabe en el área visible (frame: px × mm/px)
         maxX = self.cameraResolution[1] * self.mmPixel
         maxY = self.cameraResolution[0] * self.mmPixel
-        inset = 250.0
-        # AVISO, no veto: quien decide el slot es cada robot, que conoce la arena
-        # por NAV_CONFIG|ARENA y corrige el ángulo si le queda contra una pared.
-        # Además, para n==1 el firmware usa el bearing líder→robot y no este
-        # abanico, así que abortar con esta fórmula cancelaba congregaciones
-        # perfectamente viables (visto 2026-07-27).
+        inset = SLOT_WALL_MARGIN_MM
         if not all(inset <= sx <= maxX - inset and inset <= sy <= maxY - inset
                    for sx, sy in (slotPos(i) for i in range(n))):
             print(f'⚠ El anillo nominal (r={spacing:.0f}mm) roza los bordes con el '
                   f'líder en ({lx:.0f},{ly:.0f}); cada robot ajustará su slot. '
                   f'Para menos rodeos, acercá el líder al centro.')
 
-        # Asignación anti-cruce POR POSICIÓN: cada follower al slot LIBRE cuya
-        # posición absoluta esté más cerca (mínima distancia de viaje). Se empareja
-        # sobre las posiciones de slot (el mismo 2π·idx/n que ejecuta el firmware),
-        # no sobre bearings: comparar ángulos cruzaba si la convención de marco de
-        # la cámara difería del atan2 del firmware (visto 2026-07-23).
         slotXY = {idx: slotPos(idx) for idx in range(n)}
         pairs = sorted(
             (math.dist(self.robots[rid].getPose()[:2], slotXY[idx]), rid, idx)
@@ -2429,23 +2410,31 @@ class Base(object):
 
 
     def startFormation(self, args):
-        """
-        Inicia una formación: FORMATION.<figura> <líderID>
-        Figuras: linea (fila perpendicular al heading del líder), cuna (V detrás
-        del líder), circulo (distribución angular, como la congregación).
+        """Inicia una formación (BASE.FORMATION|figura|líder[|espaciado]).
 
-        La base asigna los índices de slot conociendo dónde está cada follower
-        (mínimo cruce de trayectorias): para linea/cuna se ordenan por su
-        coordenada lateral respecto al heading del líder, para circulo por su
-        bearing alrededor del líder — el follower que ya está a la derecha
-        recibe el slot derecho.
+        Figuras: linea (fila perpendicular al rumbo del líder), cuna (V detrás del
+        líder) y circulo (como la congregación). Antes de mandar nada verifica, con la
+        misma fórmula que el firmware, que los slots de la línea o la cuña caigan
+        dentro de la ARENA (arenaMm) con SLOT_WALL_MARGIN_MM de margen. Si la línea no
+        entra, prueba como columna sobre el rumbo del líder; si igual no entra, dice
+        qué slot se sale y por cuánto, para saber cuánto mover al líder. El círculo no
+        se rechaza: el firmware agranda el radio o junta los slots en el arco libre;
+        solo se avisa.
+
+        Los slots se asignan según dónde está cada seguidor para que no se crucen: en
+        la línea y la cuña por su posición lateral respecto del líder, en el círculo
+        por su rumbo alrededor del líder. Los robots que la cámara no ve van al final,
+        con los slots que sobran, para no correr los de los demás.
+
+        Parámetros:
+        - args (str): 'figura líderID [espaciado_mm]'.
         """
         parts = args.split()
         if len(parts) not in (2, 3) or parts[0] not in ('linea', 'cuna', 'circulo'):
             print('Formato: FORMATION.linea|cuna|circulo líderID [espaciado_mm]')
             return
         shape, leaderID = parts[0], parts[1]
-        spacing = float(parts[2]) if len(parts) == 3 else 300.0
+        spacing = float(parts[2]) if len(parts) == 3 else FORMATION_DEFAULT_SPACING_MM
         if leaderID not in self.robots:
             print(f'Error: Robot líder {leaderID} no encontrado')
             return
@@ -2459,13 +2448,12 @@ class Base(object):
         rad = math.radians(lang)
 
         def slotOffset(shape, idx, axisDeg):
-            """Réplica de formation_slot del robot — para validar límites.
+            """Desplazamiento del slot idx respecto del líder, en mm.
 
-            Vale para linea y cuna, que el firmware calcula con esta misma
-            fórmula. NO vale para circulo: allá el firmware usa
-            SafeRingSlotAngle, que agranda el radio hasta 2.5x y confina los
-            slots al arco más largo libre de paredes. Por eso el círculo no se
-            valida con esto (ver más abajo).
+            Es la misma fórmula del firmware para la línea y la cuna; en la
+            cuña el brazo se inclina 45 grados hacia atrás y se normaliza. Para
+            el círculo es solo el anillo nominal: el firmware lo corrige contra
+            las paredes, por eso no se valida con esto.
             """
             if shape == 'circulo':
                 ang = 2 * math.pi * idx / max(1, n)
@@ -2473,28 +2461,20 @@ class Base(object):
             pa = rad + math.pi / 2 + math.radians(axisDeg)
             k = idx // 2 + 1
             side = 1 if idx % 2 == 0 else -1
-            # Dirección unitaria del brazo. La cuña la inclina 45° hacia atrás y
-            # se normaliza: los dos sumandos son unitarios y perpendiculares, así
-            # que sin el 1/√2 el slot k quedaría a k·spacing·1.414.
             ax, ay = side * math.cos(pa), side * math.sin(pa)
             if shape == 'cuna':
                 ax = (ax - math.cos(rad)) * math.sqrt(0.5)
                 ay = (ay - math.sin(rad)) * math.sqrt(0.5)
             return k * spacing * ax, k * spacing * ay
 
-        # Validar que TODOS los slots caigan dentro de la ARENA (con margen para
-        # staging+robot). Antes el límite era cameraResolution × mmPixel, que no
-        # es ni la arena ni el FOV: es la escala del mapa de display. En el lab
-        # daba 2170x1221mm contra una arena de 2400x1750, así que el techo caía
-        # en y=971 — apenas por encima del centro (y=875) — y CUALQUIER slot
-        # colocado más arriba que un líder centrado se rechazaba. La pose real
-        # sale de solvePnP, no de esa escala: hay robots medidos en y=1594.
-        # Mismo error que en GT el 2026-07-29; ver arenaMm().
         maxX, maxY = self.arenaMm()
-        inset = 250.0
+        inset = SLOT_WALL_MARGIN_MM
 
         def culpables(axisDeg):
-            """Slots que se salen, con cuánto se pasan. Vacío = cabe."""
+            """Slots que se salen de la arena con este eje, y cuánto se pasan.
+
+            Retorna una lista de (idx, x, y, exceso_mm); vacía si todo cabe.
+            """
             fuera = []
             for idx in range(n):
                 ox, oy = slotOffset(shape, idx, axisDeg)
@@ -2507,13 +2487,6 @@ class Base(object):
 
         axis = 0.0
         if shape == 'circulo':
-            # El círculo NO se rechaza. SafeRingSlotAngle ya garantiza en el
-            # firmware que ningún slot toque la pared: agranda el radio hasta
-            # 2.5x y reparte los slots en el arco libre más largo, con su propio
-            # margen de 200mm. Validarlo acá contra un anillo plano de radio
-            # nominal solo producía rechazos falsos — negaba círculos que el
-            # robot habría colocado bien. Se avisa, eso sí, porque el radio real
-            # puede terminar siendo bastante mayor que el pedido.
             aprietan = culpables(0.0)
             if aprietan:
                 print(f'ℹ El anillo de {spacing:.0f}mm no entra entero donde '
@@ -2526,9 +2499,6 @@ class Base(object):
                 print('⚠ La fila perpendicular no cabe — usando el eje del '
                       'heading del líder (columna)')
             elif fuera:
-                # Decir QUÉ slot falla y por cuánto. Sin esto, un rechazo por
-                # 9mm (pasó el 2026-08-05) es indistinguible de uno por medio
-                # metro, y no hay forma de saber cuánto mover al líder.
                 print(f'✗ La formación {shape} no cabe con el líder en '
                       f'({lx:.0f},{ly:.0f}). Arena {maxX:.0f}x{maxY:.0f}mm, '
                       f'margen {inset:.0f}mm:')
@@ -2540,18 +2510,13 @@ class Base(object):
                 return
 
         pa = rad + math.pi / 2 + math.radians(axis)
-        px, py = math.cos(pa), math.sin(pa)   # eje efectivo de la fila
+        px, py = math.cos(pa), math.sin(pa)
 
-        # Los invisibles van al FINAL, no al medio. Antes devolvían 0.0, que es
-        # una coordenada lateral perfectamente válida: un robot que la cámara no
-        # veía se colaba entre los visibles y les corría el slot a todos. La
-        # asignación anti-cruce se degradaba en silencio justo cuando más falta
-        # hacía. Ahora los visibles se reparten sus slots correctamente y los
-        # invisibles ocupan los que sobran, en orden de id (determinista).
         invisibles = [rid for rid in followers
                       if self.robots[rid].getPose()[0] == -1]
 
         def followerKey(rid):
+            """Orden de un seguidor: posición lateral o rumbo; invisibles al final."""
             fx, fy, _ = self.robots[rid].getPose()
             if fx == -1:
                 return float('inf')
@@ -2560,6 +2525,7 @@ class Base(object):
             return (fx - lx) * px + (fy - ly) * py
 
         def slotKey(idx):
+            """Orden de un slot, con el mismo criterio que followerKey."""
             if shape == 'circulo':
                 return 2 * math.pi * idx / max(1, n)
             return (1 if idx % 2 == 0 else -1) * (idx // 2 + 1)
@@ -2588,13 +2554,13 @@ class Base(object):
 
 
     def updateRobotPosition(self, robotID, x, y, angle):
-        """
-        Actualiza la posición de un robot en el registro interno.
+        """Guarda la última pose conocida de un robot con la hora de llegada.
 
         Parámetros:
         - robotID (str): ID del robot.
-        - x, y (float): Coordenadas en mm.
-        - angle (float): Ángulo en grados.
+        - x (float): posición x, en mm.
+        - y (float): posición y, en mm.
+        - angle (float): rumbo, en grados.
         """
         self.robotPositions[robotID] = {
             'x': x, 'y': y, 'angle': angle,
@@ -2603,11 +2569,14 @@ class Base(object):
 
 
     def getDistanceBetweenRobots(self, robotID1, robotID2):
-        """
-        Calcula la distancia euclidiana entre dos robots.
+        """Calcula la distancia entre dos robots según su última pose registrada.
+
+        Parámetros:
+        - robotID1 (str): ID del primer robot.
+        - robotID2 (str): ID del segundo robot.
 
         Retorna:
-        - float: Distancia en mm, o -1 si algún robot no existe o no tiene pose.
+        - float: distancia en mm, o -1 si algún robot no existe o no tiene pose.
         """
         if robotID1 not in self.robots or robotID2 not in self.robots:
             return -1
@@ -2622,14 +2591,13 @@ class Base(object):
 
 
     def isCongregationComplete(self, threshold=100):
-        """
-        Verifica si todos los robots están cerca del líder.
+        """Dice si todos los seguidores están cerca del líder.
 
         Parámetros:
-        - threshold (float): Distancia máxima en mm para considerar "cerca".
+        - threshold (float): distancia máxima al líder, en mm.
 
         Retorna:
-        - bool: True si todos están dentro del umbral respecto al líder.
+        - bool: True si hay congregación activa y todos están dentro del umbral.
         """
         if not self.congregationActive or self.leaderID is None:
             return False
@@ -2643,10 +2611,6 @@ class Base(object):
 
         return True
 
-
-    # =========================================================================
-    # ENTRADA DE USUARIO
-    # =========================================================================
 
     # =========================================================================
     # CALIBRACIÓN POR ROBOT (gyro yawScale + encoder PPR, cámara como patrón)
