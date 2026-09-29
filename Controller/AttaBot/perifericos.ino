@@ -21,7 +21,7 @@
 // El parpadeo se mide con millis() y no con delay(), para no bloquear el ciclo
 // principal. En color fijo se reescribe cada ledSolidRefreshMs.
 //******************************************************************************
-void LedController::update() {
+void LedController::Update() {
 	unsigned long now = millis();
 	switch (currentState) {
 	case OFF:
@@ -99,7 +99,7 @@ void SetupIMU() {
 		DebugSerialPrintln("  1. Conexión física del cable Qwiic");
 		DebugSerialPrintln("  2. AD0_VAL debe ser 1 (0x69) o 0 (0x68)");
 		DebugSerialPrintln("  3. Que no haya conflictos con otros dispositivos I2C");
-		ledCtrl.setBlink(255, 0, 0, maxBrightness, ledImuMissingBlinkMs);
+		ledCtrl.SetBlink(255, 0, 0, maxBrightness, ledImuMissingBlinkMs);
 		return;
 	}
 
@@ -110,7 +110,7 @@ void SetupIMU() {
 	if (!success) {
 		DebugSerialPrintln("ERROR: Falló initializeDMP()");
 		DebugSerialPrintln("Verifica que ICM_20948_USE_DMP esté definido en ICM_20948_C.h");
-		ledCtrl.setBlink(255, 128, 0, maxBrightness, ledDmpErrorBlinkMs);
+		ledCtrl.SetBlink(255, 128, 0, maxBrightness, ledDmpErrorBlinkMs);
 		return;
 	}
 
@@ -131,11 +131,11 @@ void SetupIMU() {
 
 	if (!success) {
 		DebugSerialPrintln("ERROR: Falló configurando FIFO/DMP");
-		ledCtrl.setBlink(0, 255, 0, maxBrightness, ledDmpErrorBlinkMs);
+		ledCtrl.SetBlink(0, 255, 0, maxBrightness, ledDmpErrorBlinkMs);
 		return;
 	}
 
-	biasStore store;
+	BiasStore store;
 	preferences.begin("attabot-config", true);
 	store.biasGyroX  = preferences.getInt("bias_gx", 0);
 	store.biasGyroY  = preferences.getInt("bias_gy", 0);
@@ -173,9 +173,9 @@ void SetupIMU() {
 
 	imuAvailable = true;
 	DebugSerialPrintln("IMU inicializada exitosamente");
-	ledCtrl.setSolid(0, 255, 0, maxBrightness);
+	ledCtrl.SetSolid(0, 255, 0, maxBrightness);
 	delay(imuReadyLedMs);
-	ledCtrl.setOff();
+	ledCtrl.SetOff();
 }
 
 //******************************************************************************

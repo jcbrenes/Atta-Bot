@@ -744,7 +744,7 @@ void StateSearchApproach() {
 		search.Reset();
 		frontSensor.enableColor(false);
 		instructionList.clear();
-		ledCtrl.setSolid(0, 255, 0, maxBrightness);
+		ledCtrl.SetSolid(0, 255, 0, maxBrightness);
 		state = STOP;
 	} else {
 		SearchEvadeAndResume();
@@ -768,7 +768,7 @@ void StateSearchApproach() {
 // lectores viejos que solo toman los tres primeros siguen funcionando.
 //******************************************************************************
 void loop() {
-	ledCtrl.update();
+	ledCtrl.Update();
 	WiFiStatus();
 	SetupFrontSensor();
 #ifdef DebugSerial

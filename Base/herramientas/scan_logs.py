@@ -13,7 +13,7 @@ from collections import defaultdict, Counter
 # Los scripts viven en un subdirectorio, asi que la carpeta Base — donde estan
 # los logs, los paquetes de datos y configSystem.json — es la de arriba.
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# 0 = marker de origen; 1..11 los robots (MAX_NEIGHBORS del firmware + 1). Con
+# 0 = marker de origen; 1..11 los robots (DisperseState::maxNeighbors del firmware + 1). Con
 # el tope viejo de 4, la campana de simulacion de 10 robots reportaba seis
 # 'markers fantasma' con 54 mil detecciones cada uno, que eran robots legitimos.
 KNOWN_IDS = {str(i) for i in range(12)}

@@ -431,7 +431,7 @@ void ReactiveNavStep() {
 // @return Indice del slot asignado a este robot.
 //******************************************************************************
 int MeetSlotIndex(float tx, float ty, float ring, int n) {
-	const int maxRobots = DisperseState::MAX_NEIGHBORS + 1;
+	const int maxRobots = DisperseState::maxNeighbors + 1;
 	const float swapEpsilonMm = 0.01f;
 	int   id[maxRobots];
 	float px[maxRobots], py[maxRobots];

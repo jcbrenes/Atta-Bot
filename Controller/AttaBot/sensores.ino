@@ -42,12 +42,12 @@ void SetupFrontSensor() {
 	if (frontSensor.begin()) {
 		frontSensorInitialized = true;
 		SetColorExposure(colorGain, colorIntegrationMs);
-		ledCtrl.setOff();
+		ledCtrl.SetOff();
 		DebugSerialPrintln(" Sensor APDS-9960 inicializado correctamente");
 	} else {
 		DebugSerialPrintln(
 		    " Falló la inicialización del sensor APDS-9960. Reintentando...");
-		ledCtrl.setBlink(255, 128, 0, maxBrightness, ledFrontSensorBlinkMs);
+		ledCtrl.SetBlink(255, 128, 0, maxBrightness, ledFrontSensorBlinkMs);
 	}
 }
 
@@ -155,7 +155,7 @@ void WiFiStatus() {
 			DebugSerialPrintf("SSID: %s\n", ssid);
 			DebugSerialPrintf("MAC: %s\n", WiFi.macAddress().c_str());
 			DebugSerialPrintf("Hostname: %s\n", WiFi.getHostname());
-			ledCtrl.setBlink(0, 255, 255, maxBrightness, ledWifiBlinkMs);
+			ledCtrl.SetBlink(0, 255, 255, maxBrightness, ledWifiBlinkMs);
 			wifiConnecting = true;
 			lastWifiAttempt = millis();
 			retryCount = 0;
@@ -198,7 +198,7 @@ void WiFiStatus() {
 			DebugSerialPrintln("=======================");
 			firstConnect = false;
 		}
-		ledCtrl.setOff();
+		ledCtrl.SetOff();
 	}
 }
 
@@ -280,14 +280,14 @@ void ReadSensors() {
 
 	if (debugUdp == 3) {
 		if (obstacles.HasAnyObstacle()) {
-			ledCtrl.setSolid(255, 128, 0, maxBrightness);
+			ledCtrl.SetSolid(255, 128, 0, maxBrightness);
 		} else {
-			ledCtrl.setOff();
+			ledCtrl.SetOff();
 		}
 	} else {
 		if ((digitalRead(batteryStatus) == LOW) &&
 		    ((millis() - lowBatteryTime) >= minLowBatteryTime)) {
-			ledCtrl.setSolid(255, 255, 0, ledFullBrightness);
+			ledCtrl.SetSolid(255, 255, 0, ledFullBrightness);
 		}
 	}
 

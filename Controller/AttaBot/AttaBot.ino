@@ -152,8 +152,8 @@ const int maxPWMValue = (1 << pwm_resolution) - 1;
 // Fraccion del PWM maximo por debajo de la cual los motores no arrancan.
 const double minPwmFraction = 0.20;
 const int minPWMValue = maxPWMValue * minPwmFraction;
-pidConstants pidSpeed(110, 375, 2);
-kalmanFilter kfPID(6.0, 1.0, 1.0);
+PidConstants pidSpeed(110, 375, 2);
+KalmanFilter kfPID(6.0, 1.0, 1.0);
 
 // Sensores de obstáculos
 const int observationPeriod = 28800;
@@ -520,7 +520,7 @@ const int messageBaseReady = 1;
 std::array<float, 2> fsmInstruction;
 std::deque<std::array<float, 2>> instructionList;
 
-pose robotPose(0, 0, 0);
+Pose robotPose(0, 0, 0);
 
 // Evasión
 bool isEvading = false;
@@ -530,9 +530,9 @@ bool resumeScheduled = false;
 bool obstacleDetected = false;
 
 // Controladores PID
-pidController leftControl(kfPID, pidSpeed, samplingTimeS, minPWMValue,
+PidController leftControl(kfPID, pidSpeed, samplingTimeS, minPWMValue,
                           maxPWMValue);
-pidController rightControl(kfPID, pidSpeed, samplingTimeS, minPWMValue,
+PidController rightControl(kfPID, pidSpeed, samplingTimeS, minPWMValue,
                            maxPWMValue);
 
 // Hardware
@@ -619,7 +619,7 @@ inline float NormalizeAngle(float angle);
 
 // IMU
 void SetupIMU();
-void SaveIMUBias(biasStore* store);
+void SaveIMUBias(BiasStore* store);
 void LeerYaw();
 void EkfTick();
 bool AcceptCameraPose(float newX, float newY, float newAngle);
@@ -886,7 +886,7 @@ void SavePID(float kp, float ki, float kd) {
 //
 // @param store Sesgos a guardar.
 //******************************************************************************
-void SaveIMUBias(biasStore* store) {
+void SaveIMUBias(BiasStore* store) {
 	preferences.begin("attabot-config", false);
 	preferences.putInt("bias_gx", store->biasGyroX);
 	preferences.putInt("bias_gy", store->biasGyroY);
@@ -991,7 +991,7 @@ void setup() {
 	FastLED.addLeds<WS2812, ledPin, GRB>(leds, NUM_LEDS);
 	FastLED.setBrightness(maxBrightness);
 	FastLED.setMaxRefreshRate(ledMaxRefreshHz);
-	ledCtrl.setOff();
+	ledCtrl.SetOff();
 	DebugSerialPrintln("[6] LEDs OK");
 
 	DebugSerialPrintln("[7] Inicializando OTA y UDP...");

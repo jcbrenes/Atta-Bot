@@ -492,8 +492,8 @@ void HandleMeet(const std::array<String, 6> &arguments) {
 	congregation.globalTargetY = arguments[2].toFloat();
 
 	int n = disperse.nCount + 1;
-	if (n > DisperseState::MAX_NEIGHBORS + 1) {
-		n = DisperseState::MAX_NEIGHBORS + 1;
+	if (n > DisperseState::maxNeighbors + 1) {
+		n = DisperseState::maxNeighbors + 1;
 	}
 	float ring = (n >= 2) ? meetSlotSpacingMm / (2.0f * sinf(PI / n)) : meetMinRadiusMm;
 	if (ring < meetMinRadiusMm) {
@@ -802,7 +802,7 @@ void HandleNeighborPositions(const std::array<String, 6> &arguments) {
 	disperse.nCount = 0;
 	String list = arguments[1];
 	int start = 0;
-	while (start < (int)list.length() && disperse.nCount < DisperseState::MAX_NEIGHBORS) {
+	while (start < (int)list.length() && disperse.nCount < DisperseState::maxNeighbors) {
 		int semi = list.indexOf(';', start);
 		String item = (semi == -1) ? list.substring(start) : list.substring(start, semi);
 		int c1 = item.indexOf(',');
