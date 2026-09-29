@@ -14,55 +14,70 @@
 // NAVEGACIÓN REACTIVA UNIFICADA — GT y Congregación
 // ============================================================================
 
-// Ángulo del slot del anillo de congregación, seguro contra paredes y sin
-// colisiones entre slots. Determinista con datos que TODOS los seguidores
-// comparten (pose del líder, n, arena vía NAV_CONFIG|ARENA): cada uno calcula
-// el MISMO anillo y toma el ángulo de su índice, así que la repartición es
-// descentralizada y no hace falta negociar.
+//******************************************************************************
+// Calcula el angulo del slot de un robot en el anillo de congregacion, lejos de
+// las paredes y sin encimarse con los otros slots.
 //
-// Por qué no corregir solo el ángulo propio: la versión greedy rotaba cada slot
-// invasor hacia el lado libre por separado y los ENCIMABA. Medido el 2026-07-27
-// con el líder a 311mm de la pared, 5 de 9 slots quedaron a 31-62mm entre sí y
-// el enjambre nunca asentó. Acá los n slots se reparten parejos sobre el arco
-// seguro más largo, y si ese arco no alcanza para n cuerpos (MIN_ARC cada uno)
-// el radio crece hasta que sí.
+// Es determinista con datos que todos los seguidores comparten (pose del lider,
+// n y la arena de NAV_CONFIG|ARENA): cada uno arma el MISMO anillo y toma el
+// angulo de su indice, sin negociar. Muestrea el anillo en ringSamples puntos,
+// busca el arco seguro mas largo (a wallMarginMm de las paredes) y reparte los n
+// slots parejos sobre el; si el arco no alcanza para n cuerpos de
+// minArcPerRobotMm, agranda el radio por los factores de radiusGrowth. Corregir
+// cada slot por separado, como hacia la version anterior, los encimaba.
 //
-// Con n==1 (useBearing) se respeta el bearing líder→robot si cae dentro del
-// arco, que es el recorrido mínimo; si no, se va al extremo más cercano.
-// Escribe el radio efectivo en *outR, que puede ser mayor que el nominal.
+// @param lx Posicion x del lider, en mm.
+// @param ly Posicion y del lider, en mm.
+// @param idx Indice del seguidor, de 0 a n-1.
+// @param n Cantidad de seguidores.
+// @param nominalR Radio pedido para el anillo, en mm.
+// @param bearing Rumbo lider→robot, en radianes; solo se usa con useBearing.
+// @param useBearing Con n == 1: respetar el rumbo si cae dentro del arco seguro,
+//        que es el recorrido minimo; si no, ir al extremo mas cercano.
+// @param outR Devuelve el radio efectivo, que puede ser mayor que el nominal.
+//
+// @return Angulo del slot, en radianes.
+//******************************************************************************
 float SafeRingSlotAngle(float lx, float ly, int idx, int n, float nominalR,
                         float bearing, bool useBearing, float *outR) {
-	const float MARGIN = 200.0f;
-	const float MIN_ARC = 250.0f;
-	const float growth[6] = {1.0f, 1.2f, 1.4f, 1.7f, 2.0f, 2.5f};
-	const int NS = 72;
-	const float STEP = 2.0f * PI / NS;
+	const float wallMarginMm = 200.0f;
+	const float minArcPerRobotMm = 250.0f;
+	const int growthSteps = 6;
+	const float radiusGrowth[growthSteps] = {1.0f, 1.2f, 1.4f, 1.7f, 2.0f, 2.5f};
+	const int ringSamples = 72;
+	const float angleStep = 2.0f * PI / ringSamples;
 	float fallback = useBearing ? bearing : (2.0f * PI * idx) / max(1, n);
-  *outR = nominalR;
+	*outR = nominalR;
 
-	for (int gi = 0; gi < 6; gi++) {
-		float R = nominalR * growth[gi];
-		bool safe[NS];
+	for (int gi = 0; gi < growthSteps; gi++) {
+		float R = nominalR * radiusGrowth[gi];
+		bool safe[ringSamples];
 		int nSafe = 0;
-		for (int k = 0; k < NS; k++) {
-			float sx = lx + R * cosf(k * STEP);
-			float sy = ly + R * sinf(k * STEP);
-			safe[k] = (sx >= MARGIN && sy >= MARGIN &&
-			           sx <= arenaWidthMm - MARGIN && sy <= arenaHeightMm - MARGIN);
-			if (safe[k]) nSafe++;
+		for (int k = 0; k < ringSamples; k++) {
+			float sx = lx + R * cosf(k * angleStep);
+			float sy = ly + R * sinf(k * angleStep);
+			safe[k] = (sx >= wallMarginMm && sy >= wallMarginMm &&
+			           sx <= arenaWidthMm - wallMarginMm && sy <= arenaHeightMm - wallMarginMm);
+			if (safe[k]) {
+				nSafe++;
+			}
 		}
-		if (nSafe == NS) {
-      *outR = R;
+		if (nSafe == ringSamples) {
+			*outR = R;
 			return fallback;
 		}
-		if (nSafe == 0) continue;
+		if (nSafe == 0) {
+			continue;
+		}
 
 		int bestStart = 0, bestLen = 0, curStart = -1, curLen = 0;
-		for (int k = 0; k < 2 * NS; k++) {
-			if (safe[k % NS]) {
-				if (curLen == 0) curStart = k % NS;
+		for (int k = 0; k < 2 * ringSamples; k++) {
+			if (safe[k % ringSamples]) {
+				if (curLen == 0) {
+					curStart = k % ringSamples;
+				}
 				curLen++;
-				if (curLen > bestLen && curLen <= NS) {
+				if (curLen > bestLen && curLen <= ringSamples) {
 					bestLen = curLen;
 					bestStart = curStart;
 				}
@@ -70,13 +85,15 @@ float SafeRingSlotAngle(float lx, float ly, int idx, int n, float nominalR,
 				curLen = 0;
 			}
 		}
-		float arcLen = bestLen * STEP;
-		if (R * arcLen >= n * MIN_ARC || gi == 5) {
-      *outR = R;
-			float a0 = bestStart * STEP;
+		float arcLen = bestLen * angleStep;
+		if (R * arcLen >= n * minArcPerRobotMm || gi == growthSteps - 1) {
+			*outR = R;
+			float a0 = bestStart * angleStep;
 			if (useBearing) {
 				float rel = fmodf(bearing - a0 + 4.0f * PI, 2.0f * PI);
-				if (rel <= arcLen) return bearing;
+				if (rel <= arcLen) {
+					return bearing;
+				}
 				return ((2.0f * PI - rel) < (rel - arcLen)) ? a0 : a0 + arcLen;
 			}
 			return a0 + (idx + 0.5f) * arcLen / max(1, n);
@@ -85,21 +102,36 @@ float SafeRingSlotAngle(float lx, float ly, int idx, int n, float nominalR,
 	return fallback;
 }
 
-// Agrega la pose actual del líder a la ventana móvil y devuelve la promediada
-// por referencia. La cámara le mete σ≈10mm y σ≈3.8° (medido el 2026-07-27 sobre
-// un robot quieto) y ese ruido se propagaba tal cual al goal de cada seguidor.
-// El ángulo se promedia por seno/coseno para no romperse en el wrap de 360°. Si
-// el líder se movió de verdad, con un salto mayor a LEADER_SMOOTH_RESET, la
-// ventana se reinicia: así el suavizado no introduce retardo justo cuando hace
-// falta seguirlo.
+//******************************************************************************
+// Suaviza la pose del lider con una ventana movil de LEADER_SMOOTH_N lecturas.
+//
+// La camara le mete ruido a la pose del lider (sigma de unos 10 mm y 4 grados
+// con el robot quieto), y sin suavizar se propagaba tal cual al goal de cada
+// seguidor. El angulo se promedia por seno y coseno para no romperse en el
+// salto de 360 a 0. Si el lider se movio de verdad, con un salto mayor a
+// LEADER_SMOOTH_RESET, la ventana se reinicia: el suavizado no agrega retardo
+// justo cuando hay que seguirlo.
+//
+// @param xIn Posicion x recibida del lider, en mm.
+// @param yIn Posicion y recibida del lider, en mm.
+// @param angIn Rumbo recibido del lider, en grados.
+// @param xOut Devuelve la x promediada.
+// @param yOut Devuelve la y promediada.
+// @param angOut Devuelve el rumbo promediado, en grados.
+//******************************************************************************
 void SmoothLeaderPose(float xIn, float yIn, float angIn,
                       float *xOut, float *yOut, float *angOut) {
 	if (leaderSmCount > 0) {
 		float ax = 0, ay = 0;
-		for (int i = 0; i < leaderSmCount; i++) { ax += leaderSmX[i]; ay += leaderSmY[i]; }
-		ax /= leaderSmCount;  ay /= leaderSmCount;
+		for (int i = 0; i < leaderSmCount; i++) {
+			ax += leaderSmX[i];
+			ay += leaderSmY[i];
+		}
+		ax /= leaderSmCount;
+		ay /= leaderSmCount;
 		if (CalculateDistance(xIn, yIn, ax, ay) > LEADER_SMOOTH_RESET) {
-			leaderSmCount = 0;  leaderSmIdx = 0;
+			leaderSmCount = 0;
+			leaderSmIdx = 0;
 		}
 	}
 	float rad = angIn * DEG_TO_RAD;
@@ -108,60 +140,81 @@ void SmoothLeaderPose(float xIn, float yIn, float angIn,
 	leaderSmS[leaderSmIdx] = sin(rad);
 	leaderSmC[leaderSmIdx] = cos(rad);
 	leaderSmIdx = (leaderSmIdx + 1) % LEADER_SMOOTH_N;
-	if (leaderSmCount < LEADER_SMOOTH_N) leaderSmCount++;
+	if (leaderSmCount < LEADER_SMOOTH_N) {
+		leaderSmCount++;
+	}
 
 	float sx = 0, sy = 0, ss = 0, sc = 0;
 	for (int i = 0; i < leaderSmCount; i++) {
-		sx += leaderSmX[i];  sy += leaderSmY[i];
-		ss += leaderSmS[i];  sc += leaderSmC[i];
+		sx += leaderSmX[i];
+		sy += leaderSmY[i];
+		ss += leaderSmS[i];
+		sc += leaderSmC[i];
 	}
-  *xOut   = sx / leaderSmCount;
-  *yOut   = sy / leaderSmCount;
-  *angOut = atan2(ss, sc) * RAD_TO_DEG;
+	*xOut   = sx / leaderSmCount;
+	*yOut   = sy / leaderSmCount;
+	*angOut = atan2(ss, sc) * RAD_TO_DEG;
 }
 
-// ¿Ya hay un REQUEST_POSITION esperando en la cola? El guard
-// congregation.waitingForResponse solo se levanta cuando la FSM EJECUTA la
-// instrucción, no cuando se encola, y entre ambos momentos puede haber cientos
-// de ms (el WAIT de arranque de CONGREGATION). Sin este chequeo se encolaban dos
-// pedidos, llegaban dos POSITION_RESPONSE, corrían dos ReactiveNavStep y la cola
-// quedaba con un ciclo duplicado: de ahí en más el robot ejecutaba giros
-// calculados para una pose vieja (medido el 2026-07-27, giros un ciclo atrasados).
+//******************************************************************************
+// Dice si ya hay un REQUEST_POSITION esperando en la cola de instrucciones.
+//
+// congregation.waitingForResponse solo se levanta cuando la FSM EJECUTA el
+// pedido, no cuando se encola, y entre las dos cosas pueden pasar cientos de
+// ms. Sin este chequeo se encolaban dos pedidos, llegaban dos respuestas y el
+// robot quedaba ejecutando giros calculados para una pose vieja.
+//
+// @return true si hay un REQUEST_POSITION en la cola.
+//******************************************************************************
 bool RequestPositionQueued() {
 	for (const auto &ins : instructionList) {
-		if ((int)ins[0] == REQUEST_POSITION) return true;
+		if ((int)ins[0] == REQUEST_POSITION) {
+			return true;
+		}
 	}
 	return false;
 }
 
-// Recalcula el slot de congregación y el waypoint de aproximación a partir de la
-// pose del líder. La usan DOS caminos: LEADER_POSITION, donde hay un robot líder
-// que difunde su pose, y CONGREGATION|VIRTUAL, un punto fijo sin nadie que
-// difunda. Vive extraída para que las dos formas de congregar no se
-// desincronicen al tocar una sola.
+//******************************************************************************
+// Recalcula el slot de congregacion y el waypoint de aproximacion a partir de
+// la pose del lider.
 //
-// El robot va primero a un waypoint de STAGING y solo después al slot, de modo
-// que la recta al objetivo nunca cruce el círculo de parking ni al líder. Cómo
-// se arma ese par depende de la forma pedida:
+// La usan los dos caminos de congregacion: LEADER_POSITION (un robot lider
+// difunde su pose) y CONGREGATION|VIRTUAL (un punto fijo); vive aparte para que
+// no se desincronicen. El robot va primero a un waypoint de STAGING y despues
+// al slot, para que la recta al objetivo nunca cruce el circulo de parking ni
+// al lider. Segun la forma pedida:
 //
-//   linea, cuna  Slots sobre dos brazos que salen del líder, el k-ésimo a k·s.
-//                En la línea el brazo es perpendicular al heading (con el eje
-//                opcional de la Base, formationAxis); en la cuña va a 135°,
-//                atrás y al costado, formando la V. El staging va POR DETRÁS de
-//                la fila, opuesto al heading, para que cada robot entre por su
-//                propio carril y no cruce los slots vecinos.
+//   linea, cuna  Slots sobre dos brazos que salen del lider, el k-esimo a k·s,
+//                con s la distancia al primer slot y la separacion entre slots
+//                del mismo brazo. En la linea el brazo es perpendicular al
+//                rumbo (mas el eje opcional formationAxis de la Base); en la
+//                cuna va a 135 grados, atras y al costado, y su direccion se
+//                normaliza porque suma dos unitarios perpendiculares. El
+//                staging queda por detras de la fila, para que cada robot entre
+//                por su carril sin cruzar los slots vecinos.
 //
-//   circulo      Slot sobre el anillo wall-safe determinista que arma
-//                SafeRingSlotAngle, con aproximación radial: el waypoint queda
-//                STAGING_MARGIN más lejos sobre el mismo rayo.
+//   circulo      Slot sobre el anillo de SafeRingSlotAngle, con aproximacion
+//                radial: el waypoint queda stagingMarginMm mas lejos sobre el
+//                mismo rayo. Se saltea el staging solo si el slot quedo sobre
+//                el rayo lider→robot con el radio nominal.
 //
-// El caso n==1 del círculo saca el slot del bearing líder→ROBOT, así que exige
-// una pose propia fresca. LEADER_POSITION suele llegar ANTES del primer
-// POSITION_RESPONSE; latchear ahí anclaba el slot a una lectura vieja y el robot
-// salía al lado contrario sin recalcular nunca (2026-07-27). Sin pose fresca se
-// pide una y se espera al próximo LEADER_POSITION, que llega a 4Hz.
+// Con n == 1 el slot del circulo sale del rumbo lider→ROBOT y exige una pose
+// propia fresca: LEADER_POSITION suele llegar antes del primer
+// POSITION_RESPONSE, y fijarlo con una pose vieja mandaba al robot al lado
+// contrario. Sin pose fresca se pide una y se espera al proximo mensaje. Una vez
+// en marcha, el goal solo se reubica si se corre mas de nav.goalDeadband, para
+// no re-apuntar contra el ruido de la pose cruda del lider.
+//
+// @param leaderX Posicion x del lider, en mm.
+// @param leaderY Posicion y del lider, en mm.
+// @param leaderAngle Rumbo del lider, en grados.
+//******************************************************************************
 void UpdateCongregationGoal(float leaderX, float leaderY, float leaderAngle) {
-	const float STAGING_MARGIN = 150.0f;
+	const float stagingMarginMm = 150.0f;
+	const float invSqrt2 = 0.70710678f;
+	const float bearingToleranceRad = 0.01f;
+	const float radiusToleranceMm = 1.0f;
 	int    n     = max(1, congregation.totalFollowers);
 	String shape = congregation.formationShape;
 	float  parkX, parkY;
@@ -175,20 +228,11 @@ void UpdateCongregationGoal(float leaderX, float leaderY, float leaderAngle) {
 		int   k    = congregation.followerIndex / 2 + 1;
 		int   side = (congregation.followerIndex % 2 == 0) ? 1 : -1;
 
-		// Dirección UNITARIA del brazo sobre el que se reparten los slots de ese
-		// lado. La cuña lo inclina 45° hacia atrás sumándole el opuesto del rumbo:
-		// como los dos sumandos son unitarios y perpendiculares, la suma mide √2 y
-		// hay que normalizarla. Sin ese 1/√2 el slot k quedaba a k·s·1.414 del
-		// líder, o sea 566mm cuando se pedían 400 (medido en lab el 2026-08-13:
-		// 550, 558 y 1151mm contra un espaciado pedido de 400).
 		float ax = side * px, ay = side * py;
 		if (shape == "cuna") {
-			const float INV_SQRT2 = 0.70710678f;
-			ax = (ax - hx) * INV_SQRT2;
-			ay = (ay - hy) * INV_SQRT2;
+			ax = (ax - hx) * invSqrt2;
+			ay = (ay - hy) * invSqrt2;
 		}
-		// Con esto s significa lo mismo en las dos figuras: distancia del líder al
-		// primer slot, y separación entre slots consecutivos del mismo brazo.
 		float ox = k * s * ax;
 		float oy = k * s * ay;
 		congregation.slotX = leaderX + ox;
@@ -197,8 +241,8 @@ void UpdateCongregationGoal(float leaderX, float leaderY, float leaderAngle) {
 			parkX = congregation.slotX;
 			parkY = congregation.slotY;
 		} else {
-			parkX = congregation.slotX - STAGING_MARGIN * hx;
-			parkY = congregation.slotY - STAGING_MARGIN * hy;
+			parkX = congregation.slotX - stagingMarginMm * hx;
+			parkY = congregation.slotY - stagingMarginMm * hy;
 		}
 	} else {
 		if (!congregation.slotAngleSet && n == 1 && !congregation.poseFresh) {
@@ -220,11 +264,8 @@ void UpdateCongregationGoal(float leaderX, float leaderY, float leaderAngle) {
 			congregation.slotRadius = effR;
 			congregation.slotAngleSet = true;
 
-			// El staging se saltea solo si el slot quedó SOBRE el rayo líder→robot con
-			// el radio nominal, porque ahí la recta al slot no cruza al líder. Si el
-			// anillo se corrió o creció, hace falta la aproximación radial.
-			if (n == 1 && fabs(congregation.slotAngle - bearing) < 0.01f &&
-			    effR <= congregation.parkingDist + 1.0f) {
+			if (n == 1 && fabs(congregation.slotAngle - bearing) < bearingToleranceRad &&
+			    effR <= congregation.parkingDist + radiusToleranceMm) {
 				congregation.stagingDone = true;
 			}
 		}
@@ -233,18 +274,14 @@ void UpdateCongregationGoal(float leaderX, float leaderY, float leaderAngle) {
 		congregation.slotY = leaderY + congregation.slotRadius * sin(angle);
 		float goalDist = congregation.stagingDone
 		                     ? congregation.slotRadius
-		                     : congregation.slotRadius + STAGING_MARGIN;
+		                     : congregation.slotRadius + stagingMarginMm;
 		parkX = leaderX + goalDist * cos(angle);
 		parkY = leaderY + goalDist * sin(angle);
 	}
 
-	// Banda muerta al reubicar el goal: LEADER_POSITION llega a ~3Hz con la pose
-	// CRUDA del líder, así que sin esto el objetivo se corría unos pocos mm en
-	// cada mensaje y el navegador terminaba re-apuntando contra el ruido en vez
-	// de contra el movimiento real del líder.
 	if (nav.isActive) {
 		if (CalculateDistance(nav.goalX, nav.goalY, parkX, parkY) >
-		nav.goalDeadband) {
+		    nav.goalDeadband) {
 			nav.goalX = parkX;
 			nav.goalY = parkY;
 		}
@@ -266,16 +303,18 @@ void UpdateCongregationGoal(float leaderX, float leaderY, float leaderAngle) {
 	}
 }
 
-// Ejecuta un paso de navegación hacia (nav.goalX, nav.goalY): calcula el ángulo
-// al objetivo, le aplica bias reactivo si hay obstáculo en los sensores IR y
-// encola TURN+WAIT+MOVE+WAIT+REQUEST_POSITION. Se llama desde el handler de
-// POSITION_RESPONSE cuando nav.isActive, y desde StateRequestPosition cuando la
-// cámara no contestó y se sigue con la pose del EKF.
+//******************************************************************************
+// Ejecuta un paso de navegacion hacia (nav.goalX, nav.goalY).
 //
-// La fuente de pose depende de EKF_NAV: con EKF_NAV|1 se navega con el estado
-// fusionado (encoders+gyro+ArUco) en vez del ArUco crudo, porque el rumbo del
-// EKF no trae el σ≈3.8° de la cámara, que es lo que disparaba los giros
-// espurios.
+// Calcula el angulo al objetivo, lo sesga si los IR ven un obstaculo (al frente
+// dobla hacia el lado del objetivo; a un costado, hacia el otro) y encola
+// TURN+WAIT+MOVE+WAIT+REQUEST_POSITION; el giro se omite si el error de rumbo
+// es menor que nav.realignThreshold. Si el robot llego al waypoint de staging de
+// una congregacion, pasa a apuntar al slot; si llego al objetivo final o se
+// agoto el tiempo, termina la navegacion. Se llama al recibir POSITION_RESPONSE
+// y desde StateRequestPosition cuando la camara no contesto. Con EKF_NAV|1 usa
+// la pose del EKF en vez del ArUco crudo, cuyo rumbo trae mas ruido.
+//******************************************************************************
 void ReactiveNavStep() {
 	bool  useEkf  = ekfNavEnabled && ekf.initialized;
 	float x       = useEkf ? ekf.x : robotPose.x;
@@ -284,8 +323,7 @@ void ReactiveNavStep() {
 
 	if (nav.HasReached(x, y)) {
 		if (congregation.IsActive() && !congregation.isLeader &&
-		!congregation.stagingDone) {
-			// Etapa 1 (waypoint de aproximación) alcanzada: entrada radial al slot
+		    !congregation.stagingDone) {
 			congregation.stagingDone = true;
 			nav.goalX = congregation.slotX;
 			nav.goalY = congregation.slotY;
@@ -313,7 +351,6 @@ void ReactiveNavStep() {
 
 	float goalAngle = atan2(dy, dx) * RAD_TO_DEG;
 
-	// ── Capa reactiva de obstáculos ──────────────────────────────────────────
 	bool frontBlocked = obstacles.centralObstacle || obstacles.IsFrontalObstacle();
 	bool rightBlocked = obstacles.rightObstacle;
 	bool leftBlocked  = obstacles.leftObstacle;
@@ -321,11 +358,10 @@ void ReactiveNavStep() {
 	isEvading = false;
 
 	float bias    = 0.0f;
-	float seg     = constrain(dist * 0.9f, 10.0f, nav.segmentDistance);
+	float seg     = constrain(dist * navSegmentFraction, navMinSegmentMm, nav.segmentDistance);
 	bool avoiding = false;
 
 	if (frontBlocked) {
-		// Elegir lado de evasión hacia el objetivo para "doblar" correctamente
 		float relGoal = NormalizeAngle(goalAngle - heading);
 		bias    = (relGoal >= 0.0f) ? -nav.avoidFrontAngle : nav.avoidFrontAngle;
 		seg     = nav.avoidSegment;
@@ -353,16 +389,16 @@ void ReactiveNavStep() {
 		fsmInstruction[1] = DegToArc(angleDiff);
 		instructionList.push_back(fsmInstruction);
 		fsmInstruction[0] = WAIT;
-		fsmInstruction[1] = 300;
+		fsmInstruction[1] = navSettleWaitMs;
 		instructionList.push_back(fsmInstruction);
 	}
 
-	if (seg > 10.0f) {
+	if (seg > navMinSegmentMm) {
 		fsmInstruction[0] = MOVE;
 		fsmInstruction[1] = seg;
 		instructionList.push_back(fsmInstruction);
 		fsmInstruction[0] = WAIT;
-		fsmInstruction[1] = 300;
+		fsmInstruction[1] = navSettleWaitMs;
 		instructionList.push_back(fsmInstruction);
 	}
 
@@ -372,90 +408,113 @@ void ReactiveNavStep() {
 }
 
 // ============================================================================
-// MEET — reparto de los slots del anillo por CERCANÍA, resuelto localmente.
-//
-// Es el mismo greedy que hacía la Base (par (distancia, robot, slot) más chico
-// primero, el que llega se queda), pero corrido por cada robot. Sin él el slot
-// saldría del orden de id y dos robots se cruzarían el camino para ocuparlo.
-//
-// Que dé lo mismo en todos NO es casualidad: las poses salen del ÚLTIMO
-// NEIGHBOR_POSITIONS, un mensaje idéntico para todos, y el orden por id fija el
-// desempate. Mismo insumo + mismo criterio = misma repartición, sin negociar y
-// sin que la Base decida nada. Por eso la pose propia se toma de ese barrido y
-// no de robotPose, que cada robot refresca en un instante distinto.
+// MEET Y DISPERSIÓN
 // ============================================================================
+
+//******************************************************************************
+// Decide que slot del anillo de MEET le toca a este robot, por cercania.
+//
+// Es el mismo reparto que hacia la Base, corrido en cada robot: primero un
+// greedy (el par robot-slot mas corto gana y el que llega se queda) y despues
+// 2-opt, que intercambia slots mientras eso acorte la suma de recorridos; eso
+// garantiza que no queden caminos cruzados, porque cruzarlos siempre es mas
+// largo. Da lo mismo en todos los robots porque las poses salen del ultimo
+// NEIGHBOR_POSITIONS, un mensaje identico para todos, y el orden por id fija el
+// desempate. Por eso la pose propia tambien se toma de ese barrido, salvo que la
+// camara no haya visto al robot.
+//
+// @param tx Posicion x del punto de encuentro, en mm.
+// @param ty Posicion y del punto de encuentro, en mm.
+// @param ring Radio del anillo, en mm.
+// @param n Cantidad de robots en el encuentro.
+//
+// @return Indice del slot asignado a este robot.
+//******************************************************************************
 int MeetSlotIndex(float tx, float ty, float ring, int n) {
-	const int MAXN = DisperseState::MAX_NEIGHBORS + 1;
-	int   id[MAXN];
-	float px[MAXN], py[MAXN];
+	const int maxRobots = DisperseState::MAX_NEIGHBORS + 1;
+	const float swapEpsilonMm = 0.01f;
+	int   id[maxRobots];
+	float px[maxRobots], py[maxRobots];
 	int   count = 0;
 
-	for (int i = 0; i < disperse.nCount && count < MAXN; i++) {
+	for (int i = 0; i < disperse.nCount && count < maxRobots; i++) {
 		id[count] = disperse.nId[i].toInt();
 		px[count] = disperse.nX[i];
 		py[count] = disperse.nY[i];
 		count++;
 	}
 	int myId = robotID.toInt();
-	if (count < MAXN) {
+	if (count < maxRobots) {
 		id[count] = myId;
-		// Único caso en que el insumo difiere: la cámara no vio a este robot en ese
-		// barrido. Ahí no queda otra que la pose propia.
 		px[count] = disperse.selfSeen ? disperse.selfX : robotPose.x;
 		py[count] = disperse.selfSeen ? disperse.selfY : robotPose.y;
 		count++;
 	}
-	if (count > n) count = n;
-	if (count <= 1) return 0;
+	if (count > n) {
+		count = n;
+	}
+	if (count <= 1) {
+		return 0;
+	}
 
-	// El orden por id es lo que fija el desempate y hace que los N robots lleguen
-	// a la misma reparticion.
 	for (int a = 0; a < count - 1; a++) {
 		for (int b = a + 1; b < count; b++) {
 			if (id[b] < id[a]) {
-				int   ti = id[a]; id[a] = id[b]; id[b] = ti;
-				float t  = px[a]; px[a] = px[b]; px[b] = t;
-				t = py[a];        py[a] = py[b]; py[b] = t;
+				int ti = id[a];
+				id[a] = id[b];
+				id[b] = ti;
+				float t = px[a];
+				px[a] = px[b];
+				px[b] = t;
+				t = py[a];
+				py[a] = py[b];
+				py[b] = t;
 			}
 		}
 	}
 
-	float sx[MAXN], sy[MAXN];
+	float sx[maxRobots], sy[maxRobots];
 	for (int s = 0; s < count; s++) {
 		float ang = 2.0f * PI * s / count;
 		sx[s] = tx + ring * cosf(ang);
 		sy[s] = ty + ring * sinf(ang);
 	}
 
-	bool robotDone[MAXN] = {false};
-	bool slotDone[MAXN]  = {false};
-	// asg[robot] = slot. Greedy: gana el par mas corto, y el que llega se queda.
-	int  asg[MAXN];
-	for (int k = 0; k < count; k++) asg[k] = k;
+	bool robotDone[maxRobots] = {false};
+	bool slotDone[maxRobots]  = {false};
+	int  asg[maxRobots];
 	for (int k = 0; k < count; k++) {
-		float best = 1.0e12f;
+		asg[k] = k;
+	}
+	for (int k = 0; k < count; k++) {
+		float best = largeDistanceMm;
 		int   br = -1, bs = -1;
 		for (int r = 0; r < count; r++) {
-			if (robotDone[r]) continue;
+			if (robotDone[r]) {
+				continue;
+			}
 			for (int s = 0; s < count; s++) {
-				if (slotDone[s]) continue;
+				if (slotDone[s]) {
+					continue;
+				}
 				float d = CalculateDistance(px[r], py[r], sx[s], sy[s]);
-				if (d < best) { best = d; br = r; bs = s; }
+				if (d < best) {
+					best = d;
+					br = r;
+					bs = s;
+				}
 			}
 		}
-		if (br < 0) break;
+		if (br < 0) {
+			break;
+		}
 		robotDone[br] = true;
 		slotDone[bs]  = true;
 		asg[br] = bs;
 	}
 
-	// 2-opt: intercambiar los slots de dos robots mientras eso acorte la suma de
-	// recorridos. Es lo que garantiza que NO haya cruces — si dos caminos se
-	// cruzaran, intercambiarlos acortaría la suma por desigualdad triangular, así
-	// que el bucle no puede terminar con un cruce. El greedy solo no lo asegura.
-	// El epsilon evita que dos slots empatados se intercambien para siempre.
 	bool improved = true;
-	for (int pass = 0; pass < 2 * MAXN && improved; pass++) {
+	for (int pass = 0; pass < 2 * maxRobots && improved; pass++) {
 		improved = false;
 		for (int a = 0; a < count - 1 && !improved; a++) {
 			for (int b = a + 1; b < count && !improved; b++) {
@@ -463,8 +522,10 @@ int MeetSlotIndex(float tx, float ty, float ring, int n) {
 				            CalculateDistance(px[b], py[b], sx[asg[b]], sy[asg[b]]);
 				float swp = CalculateDistance(px[a], py[a], sx[asg[b]], sy[asg[b]]) +
 				            CalculateDistance(px[b], py[b], sx[asg[a]], sy[asg[a]]);
-				if (swp < now - 0.01f) {
-					int t = asg[a];  asg[a] = asg[b];  asg[b] = t;
+				if (swp < now - swapEpsilonMm) {
+					int t = asg[a];
+					asg[a] = asg[b];
+					asg[b] = t;
 					improved = true;
 				}
 			}
@@ -472,34 +533,49 @@ int MeetSlotIndex(float tx, float ty, float ring, int n) {
 	}
 
 	for (int r = 0; r < count; r++) {
-		if (id[r] == myId) return asg[r];
+		if (id[r] == myId) {
+			return asg[r];
+		}
 	}
 	return 0;
 }
 
-// Un paso de dispersión de enjambre, port 1:1 de maybe_disperse_hop() del
-// controller de sim validado en Webots. Se llama al recibir NEIGHBOR_POSITIONS,
-// a 1Hz. Solo actúa si la dispersión está activa, el robot está OCIOSO (sin
-// navegación ni instrucciones en cola) y conoce vecinos; un robot ocupado
-// espera al siguiente tick para reevaluar. Los saltos se acotan a DISP_ARENA
-// para que ninguno apunte a la pared.
+//******************************************************************************
+// Da, si corresponde, un salto de dispersion alejandose de los vecinos.
+//
+// Es el port de maybe_disperse_hop() del controller validado en Webots y se
+// llama al recibir NEIGHBOR_POSITIONS, a 1 Hz. Solo actua con la dispersion
+// activa, el robot ocioso y vecinos conocidos. Se da por ubicado cuando el
+// vecino mas cercano (suavizado) esta a disperse.target, con histeresis. Salta
+// por turnos: solo el de menor id entre los que estan demasiado cerca, para
+// evitar una tormenta de evasiones IR mutuas, salvo que lleve
+// disperseMaxBlockedRounds esperando. La direccion es la suma de repulsiones
+// 1/d² de los vecinos (al azar si se anulan); entre esa y sus dos rotaciones de
+// ±90 grados elige la que mas separa del vecino mas cercano, con un bono por
+// holgura a la pared, porque la esquina maximiza la separacion pero deja al
+// robot raspando dos muros. Los saltos se acotan a DISP_ARENA.
+//******************************************************************************
 void MaybeDisperseHop() {
+	const float minNeighborDistanceMm = 1.0f;
+	const float zeroNormEpsilon = 1e-9f;
+	const long randomAngleSteps = 62832;
+	const float randomAngleResolution = 10000.0f;
 	if (!disperse.IsActive() || nav.isActive || nav.pendingInit ||
 	    !instructionList.empty() || disperse.nCount == 0) {
 		return;
 	}
 	float x = robotPose.x, y = robotPose.y;
 
-	float dmin = 1e12f;
+	float dmin = largeDistanceMm;
 	for (int i = 0; i < disperse.nCount; i++) {
 		float d = CalculateDistance(x, y, disperse.nX[i], disperse.nY[i]);
-		if (d < dmin) dmin = d;
+		if (d < dmin) {
+			dmin = d;
+		}
 	}
 	float dminS = disperse.SmoothDmin(dmin);
 
-	// Histéresis de 80mm (~2σ del jitter ArUco): un robot satisfecho no se
-	// des-satisface por ruido de medición.
-	float settleAt = disperse.target - (disperse.settled ? 80.0f : 0.0f);
+	float settleAt = disperse.target - (disperse.settled ? disperseHysteresisMm : 0.0f);
 	if (dminS >= settleAt) {
 		if (!disperse.settled) {
 			disperse.settled = true;
@@ -510,69 +586,72 @@ void MaybeDisperseHop() {
 	}
 	disperse.settled = false;
 
-	// Turno secuencial: solo salta el de MENOR id entre los que están demasiado
-	// cerca; el resto espera quieto (evita la tormenta de evasiones IR mutuas).
-	// Margen de 100mm: un vecino en la banda de jitter no bloquea. Si igual
-	// quedamos bloqueados ~10 rondas, saltar de todos modos (anti-deadlock).
 	int  myId = robotID.toInt();
 	bool blockedByLower = false;
 	for (int i = 0; i < disperse.nCount; i++) {
 		float d = CalculateDistance(x, y, disperse.nX[i], disperse.nY[i]);
-		if (d < disperse.target - 100.0f && disperse.nId[i].toInt() < myId) {
+		if (d < disperse.target - disperseBlockMarginMm && disperse.nId[i].toInt() < myId) {
 			blockedByLower = true;
 		}
 	}
 	if (blockedByLower) {
 		disperse.blocked++;
-		if (disperse.blocked < 10) return;
+		if (disperse.blocked < disperseMaxBlockedRounds) {
+			return;
+		}
 	}
 	disperse.blocked = 0;
 
-	// Suma de repulsión 1/d²
 	float vx = 0, vy = 0;
 	for (int i = 0; i < disperse.nCount; i++) {
 		float d = CalculateDistance(x, y, disperse.nX[i], disperse.nY[i]);
-		if (d < 1.0f) d = 1.0f;
+		if (d < minNeighborDistanceMm) {
+			d = minNeighborDistanceMm;
+		}
 		vx += (x - disperse.nX[i]) / (d * d);
 		vy += (y - disperse.nY[i]) / (d * d);
 	}
-	// Norma nula = el robot esta justo encima del vecino y no hay direccion de
-	// huida definida; se sortea una sobre [0, 2π).
 	float norm = sqrt(vx * vx + vy * vy);
-	if (norm < 1e-9f) {
-		float ang = random(0, 62832) / 10000.0f;
-		vx = cos(ang); vy = sin(ang); norm = 1.0f;
+	if (norm < zeroNormEpsilon) {
+		float ang = random(0, randomAngleSteps) / randomAngleResolution;
+		vx = cos(ang);
+		vy = sin(ang);
+		norm = 1.0f;
 	}
 
-	// Candidatos: repulsión directa y sus dos rotaciones ±90° (escape de esquina).
-	// Score = separación del vecino más cercano + bono de holgura a la pared: un
-	// objetivo en la esquina maximiza la separación pero deja al robot raspando
-	// dos muros (348 evasiones IR en sim → 2 con el bono).
 	float cand[3][2] = { { vx, vy }, { -vy, vx }, { vy, -vx } };
-	float bestX = 0, bestY = 0, bestScore = -1e12f;
+	float bestX = 0, bestY = 0, bestScore = -largeDistanceMm;
 	bool  haveBest = false;
 	for (int c = 0; c < 3; c++) {
-		float gx = constrain(x + cand[c][0] / norm * 450.0f,
+		float gx = constrain(x + cand[c][0] / norm * disperseHopMm,
 		                     DISP_ARENA_XMIN, DISP_ARENA_XMAX);
-		float gy = constrain(y + cand[c][1] / norm * 450.0f,
+		float gy = constrain(y + cand[c][1] / norm * disperseHopMm,
 		                     DISP_ARENA_YMIN, DISP_ARENA_YMAX);
-		if (CalculateDistance(x, y, gx, gy) < 100.0f) continue;
-		float nd = 1e12f;
+		if (CalculateDistance(x, y, gx, gy) < disperseMinHopMm) {
+			continue;
+		}
+		float nd = largeDistanceMm;
 		for (int i = 0; i < disperse.nCount; i++) {
 			float d = CalculateDistance(gx, gy, disperse.nX[i], disperse.nY[i]);
-			if (d < nd) nd = d;
+			if (d < nd) {
+				nd = d;
+			}
 		}
 		float wcx = min(gx - DISP_ARENA_XMIN, DISP_ARENA_XMAX - gx);
 		float wcy = min(gy - DISP_ARENA_YMIN, DISP_ARENA_YMAX - gy);
 		float wallClear = min(wcx, wcy);
-		float score = nd + 0.5f * min(wallClear, 300.0f);
+		float score = nd + disperseWallWeight * min(wallClear, disperseWallClearCapMm);
 		if (score > bestScore) {
-			bestScore = score;  bestX = gx;  bestY = gy;  haveBest = true;
+			bestScore = score;
+			bestX = gx;
+			bestY = gy;
+			haveBest = true;
 		}
 	}
-	if (!haveBest) return;
+	if (!haveBest) {
+		return;
+	}
 
-	// Salto: iniciar navegación reactiva al mejor candidato (como GT/CONGREGATION)
 	nav.goalX       = bestX;
 	nav.goalY       = bestY;
 	nav.pendingInit = true;
@@ -583,9 +662,22 @@ void MaybeDisperseHop() {
 	              robotID.c_str(), bestX, bestY, dmin);
 }
 
+//******************************************************************************
 // Decide si el obstaculo que ven los sensores es el companero que acaba de
-// reportar su pose. Compara distancia y angulo relativo, y para los sensores
-// laterales exige ademas que el otro robot este del lado que disparo.
+// reportar su pose.
+//
+// Compara la distancia y el angulo relativo contra robotDistanceMargin y
+// maxRobotAngleMargin. Si disparo un solo lateral, exige ademas que el otro
+// robot este de ese lado.
+//
+// @param x2 Posicion x del otro robot, en mm.
+// @param y2 Posicion y del otro robot, en mm.
+// @param angle Rumbo del otro robot, en grados.
+// @param sensors Patron de ocupacion izquierda-centro-derecha que disparo.
+// @param id Id del otro robot, para el mensaje de depuracion.
+//
+// @return true si el obstaculo es ese robot.
+//******************************************************************************
 bool IsRobotObstacle(float x2, float y2, float angle, int sensors, String id) {
 	float deltaX = x2 - robotPose.x;
 	float deltaY = y2 - robotPose.y;
@@ -609,11 +701,11 @@ bool IsRobotObstacle(float x2, float y2, float angle, int sensors, String id) {
 	              angleBetweenRobots, angleDifference, sensors);
 
 	if (abs(angleDifference) <= maxRobotAngleMargin) {
-		if (sensors == 0b100 && angleDifference <= 0) {
+		if (sensors == obstaclePatternLeft && angleDifference <= 0) {
 			return true;
-		} else if (sensors == 0b001 && angleDifference >= 0) {
+		} else if (sensors == obstaclePatternRight && angleDifference >= 0) {
 			return true;
-		} else if (sensors != 0b100 && sensors != 0b001) {
+		} else if (sensors != obstaclePatternLeft && sensors != obstaclePatternRight) {
 			return true;
 		}
 	}

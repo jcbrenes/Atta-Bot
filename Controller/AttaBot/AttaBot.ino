@@ -154,6 +154,9 @@ const unsigned int sensorSamplingMarginMs = 2;
 // Detección de robots
 const float robotDistanceMargin = 260;
 const float maxRobotAngleMargin = 80;
+// Patrones de ocupacion (izquierda-centro-derecha) con un solo lateral activo.
+const int obstaclePatternLeft = 0b100;
+const int obstaclePatternRight = 0b001;
 const int obstacleWaitTime = 600;
 const int reverseDistance = -40;
 
@@ -180,6 +183,29 @@ float arenaHeightMm = 1750.0f;
 #define DISP_ARENA_XMAX (arenaWidthMm - DISP_INSET)
 #define DISP_ARENA_YMIN DISP_INSET
 #define DISP_ARENA_YMAX (arenaHeightMm - DISP_INSET)
+
+// Navegacion reactiva: pausa tras cada giro o tramo para que la pose de la
+// camara se asiente antes del proximo REQUEST_POSITION; el tramo es esta
+// fraccion de lo que falta, y por debajo del minimo no se encola.
+const int navSettleWaitMs = 300;
+const float navSegmentFraction = 0.9f;
+const float navMinSegmentMm = 10.0f;
+
+// Dispersion: histeresis de ~2 sigma del jitter ArUco para que el ruido no
+// des-satisfaga a un robot ya ubicado; margen dentro del cual un vecino de menor
+// id bloquea el turno, y rondas bloqueadas tras las que se salta igual para no
+// quedar en deadlock; largo del salto y minimo que vale la pena; peso y tope de
+// la holgura a la pared en el puntaje de cada candidato.
+const float disperseHysteresisMm = 80.0f;
+const float disperseBlockMarginMm = 100.0f;
+const int disperseMaxBlockedRounds = 10;
+const float disperseHopMm = 450.0f;
+const float disperseMinHopMm = 100.0f;
+const float disperseWallWeight = 0.5f;
+const float disperseWallClearCapMm = 300.0f;
+
+// Valor de arranque para buscar un minimo de distancias: mayor que cualquiera.
+const float largeDistanceMm = 1.0e12f;
 
 // Debug
 int debugUdp = 0;
