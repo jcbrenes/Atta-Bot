@@ -18,6 +18,15 @@ Uso:
     python banco_agente.py                     # modelo por defecto del agente
     python banco_agente.py --modelo qwen3:4b   # comparar otro modelo
     python banco_agente.py -v                  # muestra los avisos de cada caso
+    python banco_agente.py --csv banco.csv     # una fila por frase
+    python banco_agente.py --prueba frases.tsv --esperado esperado.json
+                                               # frases de terceros, nunca usadas para ajustar
+
+Las 80 frases de CASOS son el conjunto de DESARROLLO: contra ellas se ajustó el
+agente, así que su número es optimista. El que vale es el de --prueba, con
+frases de personas que no conocen el sistema (una por línea, 'sNN<TAB>frase',
+como las copia la página 'Hablale al enjambre') y el comando que pide cada
+situación; un '*' en el esperado acepta cualquier valor en ese argumento.
 """
 
 import argparse
@@ -144,21 +153,64 @@ CASOS = [
 ]
 
 
+def _coincide(obtenido, patrones):
+    """True si la propuesta es un único comando que calza con algún patrón.
+    Un '*' acepta cualquier valor en esa posición."""
+    if len(obtenido) != 1:
+        return False
+    partes = obtenido[0].split('|')
+    for patron in patrones:
+        esperadas = patron.split('|')
+        if len(esperadas) == len(partes) and all(e in ('*', p) for e, p in zip(esperadas, partes)):
+            return True
+    return False
+
+
+def casos_de_prueba(ruta_frases, ruta_esperado):
+    """Frases de terceros ('sNN<TAB>frase' por línea, como las copia la página
+    'Hablale al enjambre') con el comando que pide cada situación.
+
+    Devuelve (situación, frase, patrones). Las líneas que no son de una
+    situación ('libre', el encabezado) se saltan: no tienen respuesta esperada.
+    """
+    import json
+    esperado = json.load(open(ruta_esperado))
+    casos = []
+    for linea in open(ruta_frases, encoding='utf-8'):
+        sit, _, frase = linea.rstrip('\n').partition('\t')
+        if sit in esperado and frase.strip():
+            casos.append((sit, frase.strip(), esperado[sit]))
+    return casos
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[1])
     ap.add_argument('--modelo', default=agente.MODELO)
     ap.add_argument('--csv', help='guarda una fila por frase (para tablas y gráficos)')
+    ap.add_argument('--prueba', metavar='FRASES',
+                    help='conjunto de prueba: frases de terceros (sNN<TAB>frase); '
+                         'necesita --esperado')
+    ap.add_argument('--esperado', metavar='JSON', help='comando esperado por situación')
     ap.add_argument('-v', '--verbose', action='store_true')
     a = ap.parse_args()
 
+    if a.prueba:
+        casos = [(sit, frase, set(pat)) for sit, frase, pat in
+                 casos_de_prueba(a.prueba, a.esperado)]
+    else:
+        casos = CASOS
+
     filas = []
-    for categoria, frase, esperado in CASOS:
+    for categoria, frase, esperado in casos:
         try:
             p = agente.proponer(frase, IDS, POSES, ARENA, modelo=a.modelo)
         except ConnectionError as e:
             sys.exit(str(e))
         obtenido = [f'{d}.{i}' for d, i in p.comandos]
-        if isinstance(esperado, set):
+        if a.prueba:
+            ok = _coincide(obtenido, esperado)
+            esperado = ' o '.join(sorted(esperado))
+        elif isinstance(esperado, set):
             ok = tuple(obtenido) in esperado
             esperado = ' o '.join(' + '.join(e) for e in esperado)
         else:
@@ -172,12 +224,12 @@ def main():
                 print(f'          ⚠ {av}')
 
     print()
-    for categoria in dict.fromkeys(c for c, *_ in CASOS):
+    for categoria in dict.fromkeys(c for c, *_ in casos):
         de = [f for f in filas if f[0] == categoria]
         print(f'  {categoria:13s} {sum(f[4] for f in de):3d}/{len(de):<3d}')
     tiempos = sorted(f[5] for f in filas)
     bien = sum(f[4] for f in filas)
-    print(f'\n{a.modelo}: {bien}/{len(CASOS)} correctas, '
+    print(f'\n{a.modelo}: {bien}/{len(casos)} correctas, '
           f'latencia mediana {tiempos[len(tiempos) // 2]:.1f}s, máx {tiempos[-1]:.1f}s')
     if a.csv:
         import csv
@@ -185,7 +237,7 @@ def main():
             w = csv.writer(f)
             w.writerow(('categoria', 'frase', 'esperado', 'obtenido', 'ok', 'segundos'))
             w.writerows((c, fr, e, o, int(ok), f'{s:.2f}') for c, fr, e, o, ok, s in filas)
-    return 0 if bien == len(CASOS) else 1
+    return 0 if bien == len(casos) else 1
 
 
 if __name__ == '__main__':
