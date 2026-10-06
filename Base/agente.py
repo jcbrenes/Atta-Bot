@@ -112,12 +112,36 @@ def _sistema(ids: list[str]) -> str:
             "herramienta. Si la orden es para todos los robots usa destino "
             "'BROADCAST'. No inventes argumentos opcionales: inclúyelos solo "
             "si la orden da el valor. Juntarse en un PUNTO (x, y) es meet; "
-            "reunirse alrededor de un ROBOT líder es congregación.")
+            "reunirse alrededor de un ROBOT líder es congregación. Si la orden "
+            "no es algo que los robots puedan hacer, usa no_puedo.")
 
 
 def _nombre(clave: str) -> str:
     return clave.replace('.', '_').lower()
 
+
+# Descripciones que ve el modelo en lugar de la del esquema, que es para el
+# humano. '¡alto!', 'paren' y 'quietos todos' salían como BASE.STATUS con
+# 'Detiene al robot: cancela la navegación en curso' (banco, 2026-10-06): un
+# 1.7B necesita las palabras con que la gente lo pide.
+DESCRIPCIONES = {
+    'abort_nav': 'Detiene a los robots y cancela lo que estén haciendo, también '
+                 'una búsqueda: alto, paren, quietos, stop, deténganse, cancelen.',
+}
+
+# Una salida para lo que el enjambre no hace. Sin ella el prompt obliga a
+# llamar alguna herramienta, y 'tráiganme un café' salía como cuatro GT a la
+# esquina (banco, 2026-10-06). No es un comando: deja la propuesta vacía con
+# el motivo como texto.
+NO_PUEDO = 'no_puedo'
+_NO_PUEDO = {'type': 'function', 'function': {
+    'name': NO_PUEDO,
+    'description': 'La orden no es una tarea de los robots (traer cosas, bailar, '
+                   'hablar) o ninguna otra herramienta la cumple. No la uses si '
+                   'alguna otra herramienta sirve.',
+    'parameters': {'type': 'object', 'required': ['motivo'],
+                   'properties': {'motivo': {'type': 'string',
+                                             'description': 'por qué no se puede'}}}}}
 
 _POR_NOMBRE = {_nombre(k): k for k in HERRAMIENTAS}
 _POR_NOMBRE.update({n: clave for n, (clave, _) in VARIANTES.items()})
@@ -140,8 +164,10 @@ def herramientas_ollama() -> list[dict[str, Any]]:
         salida.append({'type': 'function',
                        'function': {'name': nombre,
                                     'description': VARIANTES.get(
-                                        nombre, (clave, t['description']))[1],
+                                        nombre, (clave, DESCRIPCIONES.get(
+                                            nombre, t['description'])))[1],
                                     'parameters': params}})
+    salida.append(_NO_PUEDO)
     return salida
 
 
@@ -162,10 +188,46 @@ def _llamadas_en_texto(contenido: str) -> list[dict[str, Any]]:
         j = json.loads(m.group(0))
     except ValueError:
         return []
-    if isinstance(j, dict) and j.get('name') in _POR_NOMBRE:
+    if isinstance(j, dict) and (j.get('name') in _POR_NOMBRE or j.get('name') == NO_PUEDO):
         return [{'function': {'name': j['name'],
                               'arguments': j.get('arguments') or {}}}]
     return []
+
+
+_UNIDADES = {'m': 1000, 'metro': 1000, 'metros': 1000, 'cm': 10,
+             'centimetro': 10, 'centimetros': 10, 'centímetro': 10, 'centímetros': 10}
+_PALABRAS = {'uno': 1, 'una': 1, 'un': 1, 'dos': 2, 'tres': 3, 'cuatro': 4,
+             'cinco': 5, 'seis': 6, 'siete': 7, 'ocho': 8, 'nueve': 9, 'diez': 10,
+             'medio': 0.5}
+
+
+def normalizar(frase: str) -> str:
+    """Pasa a mm las distancias en m o cm, y a cifras los números en palabras
+    que nombran un robot o una distancia.
+
+    El modelo hace mal estas cuentas, y el filtro de opcionales inventados mira
+    los números de la frase: 'que se separen a un metro' tiene que traer 1000
+    para que un DISPERSE|1000 cuente como dicho, y 'robot dos' salía como un
+    DISPERSE al robot 2 (banco, 2026-10-06).
+    """
+    palabras = '|'.join(_PALABRAS)
+    unidades = '|'.join(sorted(_UNIDADES, key=len, reverse=True))
+
+    def a_mm(m: re.Match) -> str:
+        crudo = m.group(1).replace(',', '.')
+        valor = float(crudo) if crudo[0].isdigit() else _PALABRAS[crudo.lower()]
+        return f'{valor * _UNIDADES[m.group(2).lower()]:.0f} mm'
+
+    frase = re.sub(rf'\b(\d+(?:[.,]\d+)?|{palabras})\s*({unidades})\b', a_mm,
+                   frase, flags=re.I)
+    return re.sub(rf'\b(robot|el|al|del)\s+({palabras})\b',
+                  lambda m: f'{m.group(1)} {_PALABRAS[m.group(2).lower()]:g}',
+                  frase, flags=re.I)
+
+
+_PIDE_REUNIR = re.compile(r'j[uú]nt|re[uú]n|[uú]n[ae]n|unirse|agrup|congreg|'
+                          r'alrededor|hacia|para all[aá]|vayan a[hl]|todos ah[ií]',
+                          re.I)
 
 
 def _numeros(frase: str) -> set[float]:
@@ -190,6 +252,12 @@ def _armar(llamada: dict[str, Any], frase: str, ids: list[str],
             args = {}
     cmd = cs.SCHEMA[clave]
     args.update(FIJOS.get(f['name'], {}))
+    # La reunión es un paso extra que la frase tiene que pedir: el modelo elegía
+    # buscar_y_reunir en 'encuentren lo verde' y 'a ver quién encuentra primero
+    # el objeto azul' (banco, 2026-10-06). Mismo criterio que los opcionales.
+    if args.get('luego') == 'reunir' and not _PIDE_REUNIR.search(frase):
+        avisos.append('no pediste que se junten: solo buscan y se detienen')
+        args['luego'] = 'detener'
 
     # Opcionales numéricos inventados: si el número no está en la frase, fuera.
     dichos = _numeros(frase)
@@ -216,6 +284,14 @@ def _armar(llamada: dict[str, Any], frase: str, ids: list[str],
                 avisos.append(f"descarto {nombre}={args[nombre]}: no lo dijiste, "
                               f"va {defecto}")
             args[nombre] = defecto
+
+    # Un color que la frase no nombra lo eligió el modelo, no el usuario:
+    # 'busquen el morado' salía como azul (banco, 2026-10-06). Se compara por la
+    # raíz para aceptar 'roja', 'verdes'.
+    color = str(args.get('color', ''))
+    if color and color[:-1].lower() not in frase.lower():
+        avisos.append(f"no dijiste '{color}', y solo conozco {', '.join(cs.COLORES)}")
+        return None
 
     if cmd.destino == 'robot':
         destino = str(args.get('destino', '')).strip()
@@ -345,6 +421,7 @@ def proponer(frase: str, ids: list[str],
     """
     import time
 
+    frase = normalizar(frase)
     estado = []
     if arena:
         # El centro va calculado: 've al centro' salía como GT|2400|1750, las
@@ -384,9 +461,33 @@ def proponer(frase: str, ids: list[str],
         propuesta.texto = (mensaje.get('content') or '').strip()
         return propuesta
     for llamada in llamadas:
+        if llamada['function'].get('name') == NO_PUEDO:
+            args = llamada['function'].get('arguments') or {}
+            motivo = args.get('motivo', '') if isinstance(args, dict) else str(args)
+            propuesta.texto = motivo or 'la orden no es algo que el enjambre pueda hacer'
+            propuesta.comandos = []
+            return propuesta
         armado = _armar(llamada, frase, ids, arena, propuesta.avisos)
         if armado:
             propuesta.comandos.append(armado)
+    # La misma instrucción a cada robot conectado es un BROADCAST: 'exploren la
+    # arena al azar' volvía como cuatro RANDOMW, uno por robot (2026-10-06).
+    for instruccion in dict.fromkeys(i for _, i in propuesta.comandos):
+        destinos = {d for d, i in propuesta.comandos if i == instruccion}
+        if len(ids) > 1 and destinos == set(ids):
+            primero = next(k for k, c in enumerate(propuesta.comandos) if c[1] == instruccion)
+            propuesta.comandos = [c for c in propuesta.comandos if c[1] != instruccion]
+            propuesta.comandos.insert(primero, ('BROADCAST', instruccion))
+    # Una misión ocupa a todo el enjambre hasta terminar: cualquier otra
+    # maniobra en la misma propuesta la rompe. 'encuentren algo verde y después
+    # júntense alrededor' volvía como BUSCAR|verde|reunir + MEET al centro, y el
+    # MEET habría cortado la búsqueda apenas salía (banco, 2026-10-06).
+    misiones = [c for c in propuesta.comandos if c[1].startswith('BUSCAR|')]
+    if misiones and len(propuesta.comandos) > 1:
+        propuesta.avisos.append('descarto lo que venía con la misión: '
+                                + ', '.join(f'{d}.{i}' for d, i in propuesta.comandos
+                                            if (d, i) != misiones[0]))
+        propuesta.comandos = misiones[:1]
     # Un ABORT_NAV DESPUÉS de una maniobra la cancela apenas sale. 'rompan el
     # círculo y dispérsense' volvía como DISPERSE + ABORT_NAV, en ese orden, y
     # en Webots los robots no se movieron (2026-09-23). Detener y después
