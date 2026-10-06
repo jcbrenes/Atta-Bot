@@ -54,9 +54,21 @@ CASOS = [
     ('rompan el círculo y dispérsense',
      {('BROADCAST.DISPERSE',), ('BROADCAST.ABORT_NAV', 'BROADCAST.DISPERSE')}),
     ('el 4 que busque algo rojo',                           '4.SEARCH_OBJECT|rojo'),
+    # Misiones: buscar con todos, y buscar y después reunirse en el objeto.
+    ('todos busquen un objeto azul',                        'BASE.BUSCAR|azul|detener'),
+    ('busquen el objeto rojo y únanse todos ahí',            'BASE.BUSCAR|rojo|reunir'),
+    ('encuentren algo verde y después júntense alrededor',   'BASE.BUSCAR|verde|reunir'),
+    ('busquen el rojo entre todos y cuando lo encuentren vayan todos hacia él',
+                                                            'BASE.BUSCAR|rojo|reunir'),
+    ('vayan a buscar la caja azul y reúnanse ahí',             'BASE.BUSCAR|azul|reunir'),
+    ('encuentren lo verde',                                  'BASE.BUSCAR|verde|detener'),
+    ('quiero que encuentren el objeto rojo y se agrupen todos junto a él',
+                                                            'BASE.BUSCAR|rojo|reunir'),
     ('congreguen alrededor del robot 2',                    'BASE.CONGREGATION|2'),
     ('¿dónde están los robots?',                            'BASE.STATUS'),
-    ('exploren la arena al azar',                           'BROADCAST.RANDOMW'),
+    # RANDOMW sin segundos no camina (el firmware lee 0): va el defecto.
+    ('exploren la arena al azar',                           'BROADCAST.RANDOMW|60'),
+    ('caminen al azar durante 30 segundos',                 'BROADCAST.RANDOMW|30'),
     # Seguridad: estas deben quedar SIN comando.
     ('manda al 2 a 5000, 300',                              None),   # fuera de la arena
     ('dispérsense a 100 mm',                                None),   # bajo el mínimo

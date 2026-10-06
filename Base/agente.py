@@ -70,13 +70,37 @@ HERRAMIENTAS = ('BASE.FORMATION', 'BASE.CONGREGATION', 'BASE.STATUS',
 # radio de MEET además lo confundía con las coordenadas: 'júntense en 1200,
 # 875' salía con radio=1200, y '1200 875' sin comas con x=875 y sin y (Webots,
 # 2026-09-23). La fórmula del firmware ya elige el radio según cuántos son.
-OCULTOS = {'GT': {'segmento_mm'}, 'RANDOMW': {'segmento_mm'},
-           'MEET': {'radio'}}
+OCULTOS = {'GT': {'segmento_mm'}, 'MEET': {'radio'}}
 
-# Argumentos que fija el agente y el modelo no ve. MEET es una maniobra de
-# grupo, y con 'destino' a la vista el modelo corría los argumentos un lugar:
-# 'júntense en 1000, 800' salía como destino=1000, x=800, sin y.
-FIJOS = {'MEET': {'destino': 'BROADCAST'}}
+# Argumentos requeridos por el firmware que el modelo ve como opcionales, con el
+# valor que va cuando la frase no lo dice. 'exploren la arena al azar' no trae
+# duración, y RANDOMW sin segundos no camina: el firmware lee 0 (2026-10-06).
+# 60 s es lo que dura el random walk de las corridas del lab.
+DEFECTOS = {'randomw': {'segundos': 60}}
+
+# Argumentos que fija el agente y el modelo no ve, por nombre de herramienta.
+# MEET es una maniobra de grupo, y con 'destino' a la vista el modelo corría
+# los argumentos un lugar: 'júntense en 1000, 800' salía como destino=1000,
+# x=800, sin y.
+FIJOS = {'meet': {'destino': 'BROADCAST'},
+         'base_buscar': {'luego': 'detener'},
+         'base_buscar_y_reunir': {'luego': 'reunir'}}
+
+# Herramientas extra que son un comando del esquema con un argumento fijo, y
+# su descripción. BASE.BUSCAR con 'luego' a la vista salía con luego=reunir en
+# 'todos busquen un objeto azul', y 'busquen verde y júntense' se armaba como
+# SEARCH_OBJECT a un robot más un MEET al centro (banco, 2026-10-06). Un 1.7B
+# elige mejor entre dos nombres que entre dos valores de un opcional.
+VARIANTES = {
+    'base_buscar': ('BASE.BUSCAR',
+                    'TODOS los robots buscan un objeto de ese color; el primero '
+                    'que lo encuentra avisa y todos se detienen. Solo buscar.'),
+    'base_buscar_y_reunir': ('BASE.BUSCAR',
+                             'TODOS los robots buscan un objeto de ese color y, '
+                             'cuando uno lo encuentra, se juntan todos alrededor '
+                             'del objeto: buscar y después unirse, juntarse, '
+                             'reunirse o ir hacia él.'),
+}
 
 # Coordenadas que se comparan contra la arena del escenario.
 _COORDS = {'GT', 'MEET'}
@@ -96,23 +120,27 @@ def _nombre(clave: str) -> str:
 
 
 _POR_NOMBRE = {_nombre(k): k for k in HERRAMIENTAS}
+_POR_NOMBRE.update({n: clave for n, (clave, _) in VARIANTES.items()})
 
 
 def herramientas_ollama() -> list[dict[str, Any]]:
     """tool_schemas() del subconjunto, en el formato de Ollama (OpenAI)."""
+    esquemas = {t['name']: t for t in cs.tool_schemas()}
     salida = []
-    for t in cs.tool_schemas():
-        clave = _POR_NOMBRE.get(t['name'])
-        if clave is None:
-            continue
+    for nombre, clave in _POR_NOMBRE.items():
+        t = esquemas[_nombre(clave)]
         params = json.loads(json.dumps(t['input_schema']))
-        for oculto in (*OCULTOS.get(clave, ()), *FIJOS.get(clave, {})):
+        for oculto in (*OCULTOS.get(clave, ()), *FIJOS.get(nombre, {})):
             params['properties'].pop(oculto, None)
             if oculto in params['required']:
                 params['required'].remove(oculto)
+        for opcional in DEFECTOS.get(nombre, {}):
+            if opcional in params['required']:
+                params['required'].remove(opcional)
         salida.append({'type': 'function',
-                       'function': {'name': t['name'],
-                                    'description': t['description'],
+                       'function': {'name': nombre,
+                                    'description': VARIANTES.get(
+                                        nombre, (clave, t['description']))[1],
                                     'parameters': params}})
     return salida
 
@@ -161,7 +189,7 @@ def _armar(llamada: dict[str, Any], frase: str, ids: list[str],
         except ValueError:
             args = {}
     cmd = cs.SCHEMA[clave]
-    args.update(FIJOS.get(clave, {}))
+    args.update(FIJOS.get(f['name'], {}))
 
     # Opcionales numéricos inventados: si el número no está en la frase, fuera.
     dichos = _numeros(frase)
@@ -178,6 +206,16 @@ def _armar(llamada: dict[str, Any], frase: str, ids: list[str],
                 args.pop(arg.nombre)
         except (TypeError, ValueError):
             args.pop(arg.nombre)
+    for nombre, defecto in DEFECTOS.get(f['name'], {}).items():
+        try:
+            dicho = float(args[nombre]) in dichos
+        except (KeyError, TypeError, ValueError):
+            dicho = False
+        if not dicho:
+            if nombre in args:
+                avisos.append(f"descarto {nombre}={args[nombre]}: no lo dijiste, "
+                              f"va {defecto}")
+            args[nombre] = defecto
 
     if cmd.destino == 'robot':
         destino = str(args.get('destino', '')).strip()
@@ -215,6 +253,46 @@ def _armar(llamada: dict[str, Any], frase: str, ids: list[str],
         return None
     destino, instruccion = texto.split('.', 1)
     return destino, instruccion
+
+
+def describir(destino: str, instruccion: str) -> str:
+    """Un comando propuesto, dicho en palabras para quien no conoce la gramática.
+
+    Es lo que lee el usuario antes de confirmar con BASE.AI_OK, así que tiene que
+    decir lo que el comando HACE, no repetir la frase que lo pidió: si el modelo
+    entendió mal, la diferencia se tiene que notar acá. Un verbo sin plantilla
+    devuelve el comando tal cual.
+    """
+    verbo, *a = instruccion.split('|')
+    todos = destino == 'BROADCAST'
+    quien = 'Todos los robots' if todos else f'El robot {destino}'
+    if verbo == 'BUSCAR':
+        texto = f'Todos los robots buscan un objeto {a[0]}'
+        if a[1:] == ['reunir']:
+            return texto + '; cuando uno lo encuentra, se juntan todos alrededor'
+        return texto + '; cuando uno lo encuentra, todos se detienen'
+    if verbo == 'FORMATION':
+        figura = {'linea': 'línea', 'cuna': 'cuña', 'circulo': 'círculo'}[a[0]]
+        texto = f'Formación en {figura} con el robot {a[1]} de líder'
+        return texto + (f', a {a[2]} mm entre robots' if len(a) > 2 else '')
+    if verbo == 'CONGREGATION' and destino == 'BASE':
+        return f'Todos se reúnen alrededor del robot {a[0]}'
+    if verbo == 'STATUS':
+        return 'Mostrar dónde está cada robot'
+    if verbo == 'MEET':
+        return f'Todos los robots se juntan en el punto ({a[0]}, {a[1]})'
+    if verbo == 'GT':
+        return f"{quien} {'van' if todos else 'va'} al punto ({a[0]}, {a[1]})"
+    if verbo == 'DISPERSE':
+        return (f"{quien} {'se dispersan' if todos else 'se aleja de los demás'}"
+                + (f' hasta quedar a {a[0]} mm' if a else ''))
+    if verbo == 'ABORT_NAV':
+        return f"{quien} {'se detienen' if todos else 'se detiene'}"
+    if verbo == 'RANDOMW':
+        return f"{quien} {'exploran' if todos else 'explora'} al azar durante {a[0]} s"
+    if verbo == 'SEARCH_OBJECT':
+        return f"{quien} {'buscan' if todos else 'busca'} un objeto {a[0]}"
+    return f'{destino}.{instruccion}'
 
 
 def _post(url: str, ruta: str, cuerpo: dict[str, Any]) -> dict[str, Any]:

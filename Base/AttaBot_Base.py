@@ -81,6 +81,21 @@ FLICKER_REPORT_S = 0.03
 # que se validan los slots.
 FORMATION_DEFAULT_SPACING_MM = 300.0
 SLOT_WALL_MARGIN_MM = 250.0
+# Misión BUSCAR (ver Base._misionBuscar): espera máxima del hallazgo (la
+# patrulla del firmware, searchPatrolDurationMs), espera de la reunión, cada
+# cuánto se mira, pausa entre el alto y el MEET, y la geometría del anillo de
+# MEET del firmware (HandleMeet: separación entre slots y radio mínimo) más la
+# holgura con que se da por reunido a un robot. La holgura tiene que quedar por
+# DENTRO del staging, que el firmware pone 150mm afuera del anillo: con dos
+# diámetros (250mm) la misión daba por reunidos a robots que esperaban en el
+# staging sin haber entrado (Webots, 2026-10-06).
+MISION_BUSQUEDA_S = 600.0
+MISION_REUNION_S = 120.0
+MISION_POLL_S = 0.5
+MISION_PAUSA_S = 0.3
+MEET_SLOT_SPACING_MM = 250.0
+MEET_MIN_RADIUS_MM = 200.0
+MISION_HOLGURA_MM = 100.0
 # Calibración con la cámara (ver Base.startCalibration): cada cuánto se mira la
 # cámara, ventana quieta de los extremos, pérdida del marcador que aborta,
 # quietud que da por terminada la maniobra, duración mínima, repeticiones,
@@ -175,7 +190,7 @@ _ROBOT_CMDS = {
     'MOVE':             'mm',
     'TURN':             'grados',
     'GT':               'x|y[|segmento_mm]',
-    'RANDOMW':          '[segmento_mm]',
+    'RANDOMW':          'segundos',
     'MEET':             'x|y[|radio]',
     'CONGREGATION':     'liderID|indiceSeguidor[|total]',
     'FORMATION':        'figura|liderID|idx|n|eje',
@@ -187,7 +202,7 @@ _ROBOT_CMDS = {
     'COLOR_WB':         '[R|G|B]  o  RESET',
     'COLOR_K':          '[k[|SAVE]]',
     'RESET':            '',
-    'WAIT':             'ms',
+    'WAIT':             'segundos',
     'GET_STATUS':       '',
     'GET_YAW':          '',
     'GETPPR':           '',
@@ -214,9 +229,11 @@ _BASE_CMDS = {
     'CALIBRATE':    'robotID',
     'CONGREGATION': 'liderID[|espaciado_mm]',
     'FORMATION':    'linea|cuna|circulo|liderID[|espaciado_mm]',
+    'BUSCAR':       'rojo|verde|azul[|detener|reunir]',
     'OCCLUDE':      'segundos   (solo --sim)',
     'AI':           'frase en lenguaje natural',
     'AI_OK':        '',
+    'AI_NO':        '',
     'HELP':         '[verbo]',
 }
 
@@ -613,6 +630,7 @@ class Base(object):
         self.baseIP = ''
         self._legacyWarned = set()
         self._aiPendiente = []
+        self._mision = None
         self.broadcastIP = ''
         self.port = int
         self.threadInputAlive = True
@@ -2229,6 +2247,8 @@ class Base(object):
         - STATUS: guarda la respuesta a GET_STATUS campo por campo, para la GUI.
         - COLOR_QUERY (solo simulación): se lo pasa al supervisor de Webots, que
           conoce los colores del mundo y le contesta al robot.
+        - OBJECT_FOUND: lo muestra y, si hay una misión BUSCAR en curso, le pasa
+          el primer hallazgo; los siguientes se ignoran.
         - CHECK_OBSTACLE: se ignora (es entre robots).
         - Cualquier otro: se muestra.
         Si hay una calibración en curso para ese robot, también le pasa el mensaje.
@@ -2306,6 +2326,18 @@ class Base(object):
                 elif command == 'COLOR_QUERY' and self.simMode:
                     if robotFound:
                         self.simVision.sendControl(f'COLOR_QUERY.{id}')
+
+                elif command == 'OBJECT_FOUND':
+                    self.log(f'🎯 {name} encontró un objeto: {message}')
+                    mision = self._mision
+                    if (mision and robotFound and len(parts) >= 5
+                            and not mision['hallazgo'].is_set()):
+                        try:
+                            mision['objeto'] = (parts[1], float(parts[2]),
+                                                float(parts[3]), parts[4])
+                            mision['hallazgo'].set()
+                        except ValueError:
+                            pass
 
                 elif command == 'CHECK_OBSTACLE':
                     continue
@@ -2980,6 +3012,7 @@ class Base(object):
         Las dos comparten este método, así no hay dos despachadores que se
         desincronicen; solo cambia a dónde van los mensajes (log). Antes de mandar a
         un robot avisa si el destino cae fuera de la cámara o si el verbo no existe.
+        Un ABORT_NAV a todos cancela además la misión en curso (BASE.BUSCAR).
 
         Parámetros:
         - robotId (str): destino: ID de robot, BROADCAST o BASE.
@@ -2993,6 +3026,8 @@ class Base(object):
         elif robotId == 'BROADCAST':
             self.warnIfOutsideFov(instruction)
             self._warnUnknownVerb(instruction, log)
+            if self._mision and instruction.strip().upper() == 'ABORT_NAV':
+                self._mision['cancelada'].set()
             self.sendInstructionBroadcast([instruction])
         elif robotId in self.robots:
             self.warnIfOutsideFov(instruction)
@@ -3048,7 +3083,7 @@ class Base(object):
 
     def _dispatchBase(self, instruction, log):
         """Ejecuta un comando de la Base: HELP, STATUS, CALIBRATE, CONGREGATION,
-        FORMATION, AI, AI_OK u OCCLUDE.
+        FORMATION, BUSCAR, AI, AI_OK, AI_NO u OCCLUDE.
 
         Parámetros:
         - instruction (str): 'VERBO|arg|arg'.
@@ -3099,6 +3134,13 @@ class Base(object):
                 return formato()
             self.startFormation(' '.join(args))
 
+        elif verbo == 'BUSCAR':
+            color = args[0].lower() if args else ''
+            luego = args[1].lower() if len(args) > 1 else 'detener'
+            if color not in ('rojo', 'verde', 'azul') or luego not in ('detener', 'reunir'):
+                return formato()
+            self._misionBuscar(color, luego, log)
+
         elif verbo == 'AI':
             if not args:
                 return formato()
@@ -3111,6 +3153,11 @@ class Base(object):
             for destino, instruccion in pendiente:
                 self.dispatch(destino, instruccion, log)
 
+        elif verbo == 'AI_NO':
+            if self._aiPendiente:
+                self._aiPendiente = []
+                log('🤖 Propuesta descartada')
+
         elif verbo == 'OCCLUDE':
             if not self.simMode:
                 return log('OCCLUDE solo existe en modo --sim')
@@ -3121,6 +3168,15 @@ class Base(object):
 
         else:
             log(f"BASE no conoce '{verbo}'. Probá BASE.HELP")
+
+
+    def aiPendiente(self):
+        """Devuelve la propuesta del agente que espera BASE.AI_OK (vacía si no hay).
+
+        Retorna:
+        - list: pares (destino, instrucción), una copia.
+        """
+        return list(self._aiPendiente)
 
 
     @runOnThread
@@ -3161,9 +3217,87 @@ class Base(object):
             return self._dispatchBase('STATUS', log)
         self._aiPendiente = p.comandos
         for destino, instruccion in p.comandos:
-            log(f'🤖 propuesta: {destino}.{instruccion}')
+            log(f'🤖 propuesta: {agente.describir(destino, instruccion)}   '
+                f'[{destino}.{instruccion}]')
         log(f'🤖 [{p.segundos:.1f}s] BASE.AI_OK para enviarla, o una nueva '
             f'BASE.AI|... para descartarla')
+
+
+    @runOnThread
+    def _misionBuscar(self, color, luego, log):
+        """Misión BUSCAR: todos buscan un color y, con luego='reunir', se juntan
+        alrededor del primero que lo encuentre (corre en un hilo).
+
+        La secuencia la decide la Base, no el modelo de lenguaje: el modelo elige la
+        misión y sus argumentos, y de ahí en adelante todo es determinista. Manda
+        SEARCH_OBJECT a todos y espera el primer OBJECT_FOUND, que le entrega
+        readUdpConnection. Entonces manda ABORT_NAV a todos, porque el firmware solo
+        detiene al que lo encontró y los demás seguirían los 10 minutos de patrulla.
+        Con 'reunir' sigue con un MEET sobre el objeto y vigila hasta que todos estén
+        dentro del anillo del firmware más MISION_HOLGURA_MM, o informa cómo quedaron
+        si no llegan en MISION_REUNION_S. La cancela un ABORT_NAV a todos o una misión
+        nueva. Los ABORT_NAV propios salen por sendInstructionBroadcast y no por
+        dispatch, que los tomaría por un alto del operador.
+
+        Parámetros:
+        - color (str): rojo, verde o azul.
+        - luego (str): 'detener' o 'reunir'.
+        - log (callable): dónde mostrar los mensajes.
+        """
+        if self._mision:
+            self._mision['cancelada'].set()
+        mision = {'hallazgo': threading.Event(), 'cancelada': threading.Event(),
+                  'objeto': None}
+        self._mision = mision
+        try:
+            self.sendInstructionBroadcast([f'SEARCH_OBJECT|{color}'])
+            log(f'🔎 Misión: todos buscan {color}'
+                + (' y después se reúnen ahí' if luego == 'reunir' else ''))
+            t0 = time.time()
+            while not mision['hallazgo'].wait(MISION_POLL_S):
+                if mision['cancelada'].is_set():
+                    return log('🔎 Misión cancelada')
+                if time.time() - t0 > MISION_BUSQUEDA_S:
+                    self.sendInstructionBroadcast(['ABORT_NAV'])
+                    return log(f'🔎 Nadie encontró {color} en '
+                               f'{MISION_BUSQUEDA_S:.0f}s; robots detenidos')
+
+            rid, ox, oy, _ = mision['objeto']
+            self.sendInstructionBroadcast(['ABORT_NAV'])
+            log(f'🔎 El robot {rid} encontró {color} en ({ox:.0f}, {oy:.0f}) a los '
+                f'{time.time() - t0:.0f}s; los demás se detienen')
+            if luego != 'reunir':
+                return
+
+            ancho, alto = self.arenaMm()
+            x, y = min(max(ox, 0.0), ancho), min(max(oy, 0.0), alto)
+            time.sleep(MISION_PAUSA_S)
+            self.sendInstructionBroadcast([f'MEET|{x:.0f}|{y:.0f}'])
+            n = len(self.robots)
+            anillo = MEET_MIN_RADIUS_MM
+            if n >= 2:
+                anillo = max(anillo, MEET_SLOT_SPACING_MM / (2 * math.sin(math.pi / n)))
+            limite = anillo + MISION_HOLGURA_MM
+            log(f'🔎 Todos a reunirse en ({x:.0f}, {y:.0f})')
+
+            t1 = time.time()
+            while time.time() - t1 < MISION_REUNION_S:
+                if mision['cancelada'].wait(MISION_POLL_S):
+                    return log('🔎 Misión cancelada')
+                distancias = {}
+                for r, robot in self.robots.items():
+                    px, py, _ = robot.getPose()
+                    distancias[r] = None if px == -1 else math.hypot(px - x, py - y)
+                if all(d is not None and d <= limite for d in distancias.values()):
+                    return log(f'✅ Reunidos alrededor del objeto {color} en '
+                               f'{time.time() - t1:.0f}s')
+            estado = ', '.join(f'{r}: ' + ('no visible' if d is None else f'{d:.0f}mm')
+                               for r, d in sorted(distancias.items()))
+            log(f'⏱ A los {MISION_REUNION_S:.0f}s no están todos a menos de '
+                f'{limite:.0f}mm del objeto ({estado})')
+        finally:
+            if self._mision is mision:
+                self._mision = None
 
 
     def _printHelp(self, verbo, log):

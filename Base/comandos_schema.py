@@ -67,7 +67,7 @@ class Cmd:
     sub: dict[str, tuple[Arg, ...]] = field(default_factory=dict)
 
 
-def _i(n, req=True, ayuda=''): return Arg(n, 'int', req, (), ayuda)
+def _i(n, req=True, ayuda='', rango=None): return Arg(n, 'int', req, (), ayuda, rango)
 def _f(n, req=True, ayuda='', rango=None): return Arg(n, 'float', req, (), ayuda, rango)
 def _s(n, req=True, ayuda=''): return Arg(n, 'str', req, (), ayuda)
 def _e(n, ops, req=True, ayuda=''): return Arg(n, 'enum', req, tuple(ops), ayuda)
@@ -90,9 +90,11 @@ SCHEMA: dict[str, Cmd] = {
                   'Avanza una distancia en línea recta.'),
     'TURN':   Cmd('robot', (_i('grados', ayuda='positivo antihorario'),),
                   'Gira en el sitio.'),
-    'WAIT':   Cmd('robot', (_i('ms'),), 'Espera sin moverse.'),
-    'RANDOMW': Cmd('robot', (_i('segmento_mm', req=False),),
-                   'Camina al azar. Sin argumento usa el segmento por defecto.'),
+    # WAIT y RANDOMW: el firmware multiplica por 1000, son SEGUNDOS. Sin argumento
+    # toInt() da 0 y el robot no hace nada; la ayuda decía ms y [segmento_mm].
+    'WAIT':   Cmd('robot', (_i('segundos'),), 'Espera sin moverse.'),
+    'RANDOMW': Cmd('robot', (_i('segundos', rango=(1, 600)),),
+                   'Camina al azar esa cantidad de segundos, evadiendo obstáculos.'),
 
     # --- navegación ---------------------------------------------------------
     'GT':     Cmd('robot', (_f('x'), _f('y'), _f('segmento_mm', req=False)),
@@ -123,7 +125,8 @@ SCHEMA: dict[str, Cmd] = {
 
     # --- percepción ---------------------------------------------------------
     'SEARCH_OBJECT': Cmd('robot', (_e('color', COLORES),),
-                         'Patrulla buscando un objeto de ese color y avisa al encontrarlo.'),
+                         'UN robot patrulla buscando un objeto de ese color y '
+                         'avisa al encontrarlo.'),
     'COLOR_READ': Cmd('robot', (_i('ganancia', req=False, ayuda='1, 4, 16 o 64'),
                                 _i('integracion_ms', req=False, ayuda='3 a 200')),
                       'Devuelve una lectura RGBC cruda para calibrar umbrales. '
@@ -196,11 +199,20 @@ SCHEMA: dict[str, Cmd] = {
                                    _s('liderID'), _f('espaciado_mm', req=False,
                                                      rango=(250, 800))),
                           'Orquesta una formación: valida límites y reparte slots.'),
+    'BASE.BUSCAR':    Cmd('base', (_e('color', COLORES),
+                                   _e('luego', ('detener', 'reunir'), req=False,
+                                      ayuda="'reunir' si después todos deben "
+                                            "juntarse en el objeto")),
+                          'TODOS los robots buscan un objeto de ese color; el '
+                          'primero que lo encuentra avisa y los demás se '
+                          'detienen. Con luego=reunir, después se juntan todos '
+                          'alrededor del objeto.'),
     'BASE.OCCLUDE':   Cmd('base', (_f('segundos'),),
                           'Simula pérdida de marcador. Solo con --sim.'),
     'BASE.AI':        Cmd('base', (_s('frase'),),
                           'Propone un comando a partir de una orden en lenguaje natural.'),
     'BASE.AI_OK':     Cmd('base', (), 'Envía el comando que propuso BASE.AI.'),
+    'BASE.AI_NO':     Cmd('base', (), 'Descarta el comando que propuso BASE.AI.'),
     'BASE.HELP':      Cmd('base', (_s('verbo', req=False),), 'Ayuda.'),
 }
 
@@ -216,17 +228,12 @@ def _valor_ok(arg: Arg, crudo: str) -> str | None:
             return (f"'{arg.nombre}' debe ser uno de "
                     f"{'|'.join(arg.opciones)}, no '{crudo}'")
         return None
-    if arg.tipo == 'int':
+    if arg.tipo in ('int', 'float'):
         try:
-            int(crudo)
+            valor = int(crudo) if arg.tipo == 'int' else float(crudo)
         except ValueError:
-            return f"'{arg.nombre}' debe ser entero, no '{crudo}'"
-        return None
-    if arg.tipo == 'float':
-        try:
-            valor = float(crudo)
-        except ValueError:
-            return f"'{arg.nombre}' debe ser numérico, no '{crudo}'"
+            tipo = 'entero' if arg.tipo == 'int' else 'numérico'
+            return f"'{arg.nombre}' debe ser {tipo}, no '{crudo}'"
         if arg.rango and not arg.rango[0] <= valor <= arg.rango[1]:
             return (f"'{arg.nombre}' debe estar entre {arg.rango[0]:g} y "
                     f"{arg.rango[1]:g}, no {crudo}")
