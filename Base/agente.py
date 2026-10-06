@@ -459,12 +459,18 @@ def proponer(frase: str, ids: list[str],
     propuesta = Propuesta(segundos=time.time() - t0)
     if not llamadas:
         propuesta.texto = (mensaje.get('content') or '').strip()
+        # O escribe el nombre de la herramienta como texto en vez de llamarla.
+        if propuesta.texto.strip('`"\' ').lower() == NO_PUEDO:
+            propuesta.texto = 'la orden no es algo que el enjambre pueda hacer'
         return propuesta
     for llamada in llamadas:
         if llamada['function'].get('name') == NO_PUEDO:
             args = llamada['function'].get('arguments') or {}
             motivo = args.get('motivo', '') if isinstance(args, dict) else str(args)
-            propuesta.texto = motivo or 'la orden no es algo que el enjambre pueda hacer'
+            # A veces repite el nombre de la herramienta como motivo (Webots, 2026-10-06).
+            if not motivo or motivo.strip().lower() == NO_PUEDO:
+                motivo = 'la orden no es algo que el enjambre pueda hacer'
+            propuesta.texto = motivo
             propuesta.comandos = []
             return propuesta
         armado = _armar(llamada, frase, ids, arena, propuesta.avisos)
