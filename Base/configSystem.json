@@ -7,7 +7,7 @@
                 "path_distance": "dist.txt",
                 "mmPixel": "39/23",
                 "frame_processing_interval": 0.045,
-                "marker_size_mm": 100,
+                "marker_size_mm": 70,
                 "origin_x_mm": -1257.7,
                 "origin_y_mm": -341.6,
                 "reference_marker_id": "0",
@@ -58,27 +58,22 @@
         "robots": {
                 "0": {
                         "name": "Atta_0"
-                        
                 },
                 "1": {
                         "name": "Atta_1",
                         "ip": "192.168.1.101"
-                        
                 },
                 "2": {
                         "name": "Atta_2",
                         "ip": "192.168.1.102"
-                        
                 },
                 "3": {
                         "name": "Atta_3",
                         "ip": "192.168.1.103"
-                        
-                        
                 },
                 "4": {
                         "name": "Atta_4",
-                        "ip": "192.168.1.106"
+                        "ip": "192.168.1.104"
                 },
                 "5": {
                         "name": "Atta_5",
@@ -86,19 +81,23 @@
                 },
                 "6": {
                         "name": "Atta_6",
-                        "ip": "192.168.1.104"
+                        "ip": "192.168.1.106"
                 },
                 "7": {
-                        "name": "Atta_7"
+                        "name": "Atta_7",
+                        "ip": "192.168.1.107"
                 },
                 "8": {
-                        "name": "Atta_8"
+                        "name": "Atta_8",
+                        "ip": "192.168.1.108"
                 },
                 "9": {
-                        "name": "Atta_9"
+                        "name": "Atta_9",
+                        "ip": "192.168.1.109"
                 },
                 "10": {
-                        "name": "Atta_10"
+                        "name": "Atta_10",
+                        "ip": "192.168.1.110"
                 }
         }
 }
