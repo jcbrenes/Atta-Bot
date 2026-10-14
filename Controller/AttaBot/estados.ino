@@ -212,24 +212,22 @@ void StateTurn() {
 //******************************************************************************
 // Camina al azar durante instructionValue ms.
 //
-// Mientras quede tiempo se re-encola a si mismo con el resto y agrega delante
-// un tramo que sortea SelectMovementRW. Al vencerse vuelve a leer la cola.
+// Una RANDOM_WALK con duracion fija el fin en rwDeadlineMs; mientras no llegue
+// se re-encola como rwContinuation y agrega delante un tramo que sortea
+// SelectMovementRW. Al vencerse vuelve a leer la cola.
 //******************************************************************************
 void StateRandomWalk() {
-	if (previousMillisRW == 0) {
-		previousMillisRW = millis();
+	currentMillis = millis();
+	if (instructionValue != rwContinuation) {
+		rwDeadlineMs = currentMillis + (unsigned long)max(instructionValue, 0.0f);
 	}
 
-	currentMillis = millis();
-	millisDifference = currentMillis - previousMillisRW;
-	if (millisDifference < instructionValue) {
-		previousMillisRW = currentMillis;
+	if ((long)(rwDeadlineMs - currentMillis) > 0) {
 		fsmInstruction[0] = RANDOM_WALK;
-		fsmInstruction[1] = instructionValue - millisDifference;
+		fsmInstruction[1] = rwContinuation;
 		instructionList.push_front(fsmInstruction);
 		SelectMovementRW();
 	} else {
-		previousMillisRW = 0;
 		MessageDebugf("DEBUG: -1, ID: %s, Random Walk terminado",
 		              robotID.c_str());
 	}

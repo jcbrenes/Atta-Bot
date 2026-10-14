@@ -442,7 +442,11 @@ const float blindNavMaxSigma = 250.0f;
 
 // Variables de control de movimiento
 unsigned long currentMillis = millis();
-unsigned long previousMillisRW = 0;
+// Fin del random walk en curso. Lo fija cada RANDOM_WALK nuevo y las
+// continuaciones que el estado se re-encola lo reusan: si algo vacia la cola a
+// mitad de camino, la continuacion se va con ella y el proximo RANDOMW arranca
+// con su duracion entera en vez de heredar un reloj viejo.
+unsigned long rwDeadlineMs = 0;
 int millisDifference;
 int pastLeftEncoder = 0;
 int pastRightEncoder = 0;
@@ -517,6 +521,9 @@ const int robotObstacleWaitMs = instructionCompletedDelay / 2;
 const int navAbortWaitMs = 500;
 // Valor de MESSAGE_BASE que pide avisar READY a la Base.
 const int messageBaseReady = 1;
+// Valor de la RANDOM_WALK que el estado se re-encola: sigue hasta rwDeadlineMs.
+// Negativo para no confundirse con una duracion, que siempre es >= 0.
+const float rwContinuation = -1.0f;
 std::array<float, 2> fsmInstruction;
 std::deque<std::array<float, 2>> instructionList;
 

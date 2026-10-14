@@ -100,7 +100,8 @@ MISION_HOLGURA_MM = 100.0
 # cámara, ventana quieta de los extremos, pérdida del marcador que aborta,
 # quietud que da por terminada la maniobra, duración mínima, repeticiones,
 # pausas entre comandos, giro mínimo que tiene que informar la IMU, PPR
-# nominal y rango aceptado de la escala del gyro.
+# nominal, rango aceptado de la escala del gyro y espera del GET_STATUS con que
+# se leen los valores previos.
 CALIB_POLL_S = 0.03
 CALIB_REST_WINDOW_S = 0.8
 CALIB_MARKER_LOST_S = 3.0
@@ -113,6 +114,7 @@ CALIB_MIN_IMU_TURN_DEG = 300
 CALIB_NOMINAL_PPR = 574.0
 YAW_SCALE_MIN = 0.9
 YAW_SCALE_MAX = 1.1
+CALIB_STATUS_TIMEOUT_S = 2.0
 # Comandos que guarda el historial de la consola.
 HISTORY_LENGTH = 1000
 
@@ -2252,98 +2254,121 @@ class Base(object):
         - CHECK_OBSTACLE: se ignora (es entre robots).
         - Cualquier otro: se muestra.
         Si hay una calibración en curso para ese robot, también le pasa el mensaje.
+
+        Cada mensaje se atiende en _handleUdpMessage dentro de su propio try: uno
+        malformado (UTF-8 cortado, un número que no parsea) se descarta con aviso. Antes
+        la excepción mataba este hilo y la Base dejaba de contestar poses sin decir nada.
         """
         self.createConcoleLog()
         self.sock.settimeout(None)
 
         while True:
-            data, addr = self.sock.recvfrom(1024)
-            ip = addr[0]
-            peer = f'{addr[0]}:{addr[1]}' if self.simMode else ip
+            try:
+                data, addr = self.sock.recvfrom(1024)
+            except (ConnectionResetError, ConnectionRefusedError):
+                # Un ICMP de puerto inalcanzable de un envío anterior; no es un
+                # mensaje y el socket sigue sano.
+                continue
+            try:
+                self._handleUdpMessage(data, addr)
+            except Exception as e:
+                self.log(f'⚠ Mensaje descartado de {addr[0]}:{addr[1]} '
+                         f'({type(e).__name__}: {e}): {data[:80]!r}')
 
-            if self.simMode or ip != self.baseIP:
-                message = data.decode()
-                timeLog = round(time.time() - self.startTime, 3)
 
-                robotFound = False
-                for robot in self.robots.values():
-                    if robot.IP == peer:
-                        name, id = robot.name, robot.id
-                        robotFound = True
-                        break
+    def _handleUdpMessage(self, data, addr):
+        """Atiende un mensaje de un robot (ver readUdpConnection).
 
-                if not robotFound:
-                    name, id = peer, "-1"
+        Parámetros:
+        - data (bytes): el datagrama.
+        - addr (tuple): (ip, puerto) de origen.
+        """
+        ip = addr[0]
+        peer = f'{addr[0]}:{addr[1]}' if self.simMode else ip
 
-                self.addConcoleLog(timeLog, id, name, message)
+        if self.simMode or ip != self.baseIP:
+            message = data.decode(errors='replace')
+            timeLog = round(time.time() - self.startTime, 3)
 
-                if self._calib is not None and id == self._calib.get('robotID'):
-                    self._calibOnMessage(message)
+            robotFound = False
+            for robot in self.robots.values():
+                if robot.IP == peer:
+                    name, id = robot.name, robot.id
+                    robotFound = True
+                    break
 
-                parts = message.split('|')
-                command = parts[0]
+            if not robotFound:
+                name, id = peer, "-1"
 
-                if command == 'REQUEST_POSITION':
-                    if robotFound:
-                        self.sendPositionToRobot(peer, id)
-                    self.log(f'Solicitud de posición de {name}')
+            self.addConcoleLog(timeLog, id, name, message)
 
-                elif command == 'LEADER_POSITION':
-                    if len(parts) >= 5:
-                        leaderID = parts[1]
-                        leaderX, leaderY, leaderAngle = float(parts[2]), float(parts[3]), float(parts[4])
-                        self.updateRobotPosition(leaderID, leaderX, leaderY, leaderAngle)
-                        now = time.time()
-                        if now - getattr(self, '_lastLeaderLogTime', 0) >= LEADER_LOG_INTERVAL_S:
-                            self._lastLeaderLogTime = now
-                            self.log(f'Líder {leaderID} @ ({leaderX:.0f},{leaderY:.0f}) '
-                                     f'{leaderAngle:.0f}° [log 1/3s]')
-                        if self.simMode:
-                            for robot in self.robots.values():
-                                if robot.id != leaderID and robot.IP:
-                                    self.sendInstruction(robot.IP, [message], False)
+            if self._calib is not None and id == self._calib.get('robotID'):
+                self._calibOnMessage(message)
 
-                elif command == 'EKF_POSE':
-                    if robotFound and len(parts) >= 4:
-                        try:
-                            self.robots[id].ekfPose = (float(parts[1]),
-                                                       float(parts[2]),
-                                                       float(parts[3]))
-                            self.robots[id].ekfStamp = time.time()
-                        except ValueError:
-                            pass
+            parts = message.split('|')
+            command = parts[0]
 
-                elif command == 'STATUS':
-                    if robotFound:
-                        estado = {}
-                        for campo in parts[1:]:
-                            if ':' in campo:
-                                k, v = campo.split(':', 1)
-                                estado[k] = v
-                        self.robots[id].status = estado
-                        self.robots[id].statusStamp = time.time()
+            if command == 'REQUEST_POSITION':
+                if robotFound:
+                    self.sendPositionToRobot(peer, id)
+                self.log(f'Solicitud de posición de {name}')
 
-                elif command == 'COLOR_QUERY' and self.simMode:
-                    if robotFound:
-                        self.simVision.sendControl(f'COLOR_QUERY.{id}')
+            elif command == 'LEADER_POSITION':
+                if len(parts) >= 5:
+                    leaderID = parts[1]
+                    leaderX, leaderY, leaderAngle = float(parts[2]), float(parts[3]), float(parts[4])
+                    self.updateRobotPosition(leaderID, leaderX, leaderY, leaderAngle)
+                    now = time.time()
+                    if now - getattr(self, '_lastLeaderLogTime', 0) >= LEADER_LOG_INTERVAL_S:
+                        self._lastLeaderLogTime = now
+                        self.log(f'Líder {leaderID} @ ({leaderX:.0f},{leaderY:.0f}) '
+                                 f'{leaderAngle:.0f}° [log 1/3s]')
+                    if self.simMode:
+                        for robot in self.robots.values():
+                            if robot.id != leaderID and robot.IP:
+                                self.sendInstruction(robot.IP, [message], False)
 
-                elif command == 'OBJECT_FOUND':
-                    self.log(f'🎯 {name} encontró un objeto: {message}')
-                    mision = self._mision
-                    if (mision and robotFound and len(parts) >= 5
-                            and not mision['hallazgo'].is_set()):
-                        try:
-                            mision['objeto'] = (parts[1], float(parts[2]),
-                                                float(parts[3]), parts[4])
-                            mision['hallazgo'].set()
-                        except ValueError:
-                            pass
+            elif command == 'EKF_POSE':
+                if robotFound and len(parts) >= 4:
+                    try:
+                        self.robots[id].ekfPose = (float(parts[1]),
+                                                   float(parts[2]),
+                                                   float(parts[3]))
+                        self.robots[id].ekfStamp = time.time()
+                    except ValueError:
+                        pass
 
-                elif command == 'CHECK_OBSTACLE':
-                    continue
+            elif command == 'STATUS':
+                if robotFound:
+                    estado = {}
+                    for campo in parts[1:]:
+                        if ':' in campo:
+                            k, v = campo.split(':', 1)
+                            estado[k] = v
+                    self.robots[id].status = estado
+                    self.robots[id].statusStamp = time.time()
 
-                else:
-                    self.log(f'Mensaje de {name}: {message}')
+            elif command == 'COLOR_QUERY' and self.simMode:
+                if robotFound:
+                    self.simVision.sendControl(f'COLOR_QUERY.{id}')
+
+            elif command == 'OBJECT_FOUND':
+                self.log(f'🎯 {name} encontró un objeto: {message}')
+                mision = self._mision
+                if (mision and robotFound and len(parts) >= 5
+                        and not mision['hallazgo'].is_set()):
+                    try:
+                        mision['objeto'] = (parts[1], float(parts[2]),
+                                            float(parts[3]), parts[4])
+                        mision['hallazgo'].set()
+                    except ValueError:
+                        pass
+
+            elif command == 'CHECK_OBSTACLE':
+                return
+
+            else:
+                self.log(f'Mensaje de {name}: {message}')
 
 
     @runOnThread
@@ -2804,6 +2829,32 @@ class Base(object):
         return (a1 - a0, x0, y0, x1, y1)
 
 
+    def _calibReadPrevious(self, robotID, robotIP):
+        """Lee el PPR y la escala del gyro que el robot tiene antes de calibrar.
+
+        Pide GET_STATUS y espera hasta CALIB_STATUS_TIMEOUT_S a que llegue una
+        respuesta nueva; readUdpConnection la guarda en robot.status, y el campo
+        Cal trae los dos valores.
+
+        Parámetros:
+        - robotID (str): ID del robot.
+        - robotIP (str): IP del robot.
+
+        Retorna:
+        - tuple: (ppr, yaw_scale), o None si el robot no contestó.
+        """
+        robot = self.robots[robotID]
+        asked = time.time()
+        self.sendInstruction(robotIP, ['GET_STATUS'], False)
+        while time.time() - asked < CALIB_STATUS_TIMEOUT_S:
+            if robot.statusStamp >= asked:
+                m = re.search(r'ppr=([\d.]+),yaw_s=([\d.]+)',
+                              robot.status.get('Cal', ''))
+                return (float(m.group(1)), float(m.group(2))) if m else None
+            time.sleep(CALIB_POLL_S)
+        return None
+
+
     @runOnThread
     def startCalibration(self, robotID):
         """Calibra un robot usando la cámara como patrón (BASE.CALIBRATE|id).
@@ -2823,6 +2874,11 @@ class Base(object):
         mínimo solo detecta que el robot no se movió o se perdió el marcador: no acota
         el PPR, porque un robot con PPR real alto avanza poco a propósito en esta fase.
 
+        Antes de empezar lee los valores que el robot ya tiene. Si la rutina aborta,
+        le devuelve los de la fase que no llegó a guardarse (la escala en 1 o el PPR
+        nominal quedan solo en RAM, y el robot andaría con ellos hasta reiniciarse).
+        Al terminar, bien o mal, apaga el modo debug que prendió.
+
         Parámetros:
         - robotID (str): ID del robot; tiene que estar a la vista y con el área
           despejada.
@@ -2838,13 +2894,21 @@ class Base(object):
             return
 
         robotIP = self.robots[robotID].IP
+        previous = self._calibReadPrevious(robotID, robotIP)
+        if previous is None:
+            print(f'[Calib] Robot {robotID} no contestó GET_STATUS: sin sus valores '
+                  f'actuales no se podrían restaurar si la rutina aborta — cancelada')
+            return
+        prevPPR, prevYawScale = previous
         nominalPPR = CALIB_NOMINAL_PPR
         minPPR, maxPPR = 100.0, 5000.0
         minCalibDistance = 100.0
+        yawSaved = pprSaved = False
         self._calib = {'robotID': robotID, 'imuReals': [], 'completions': 0,
                        'aborted': False, 'lastEvent': time.time()}
         try:
             print(f'[Calib] === Calibrando robot {robotID} ({self.robots[robotID].name}) ===')
+            print(f'[Calib] Valores actuales: PPR={prevPPR:.1f}, yaw_scale={prevYawScale:.4f}')
             self.sendInstruction(robotIP, ['CONFIG|DEBUG|1'], False)
             time.sleep(CALIB_SHORT_PAUSE_S)
             for s in ('L', 'R', 'C'):
@@ -2873,6 +2937,7 @@ class Base(object):
                 print(f'[Calib] yaw_scale={yawScale:.4f} fuera de rango [0.9,1.1] — abortando')
                 return
             self.sendInstruction(robotIP, [f'NAV_CONFIG|YAW_SCALE|{yawScale:.4f}|SAVE'], False)
+            yawSaved = True
             print(f'[Calib] ✓ yaw_scale={yawScale:.4f} guardado en flash')
             time.sleep(CALIB_PAUSE_S)
 
@@ -2902,12 +2967,22 @@ class Base(object):
                       f'[{minPPR:.0f},{maxPPR:.0f}] — abortando')
                 return
             self.sendInstruction(robotIP, [f'SETPPR|{newPPR:.1f}|SAVE'], False)
+            pprSaved = True
             print(f'[Calib] ✓ PPR={newPPR:.1f} guardado en flash (medido {measured:.1f}mm/500mm)')
             print(f'[Calib] === Robot {robotID} calibrado: yaw_scale={yawScale:.4f}, PPR={newPPR:.1f} ===')
         finally:
             for s in ('L', 'R', 'C'):
                 self.sendInstruction(robotIP, [f'SENSOR_MASK|{s}|0'], False)
             print('[Calib] Sensores IR reactivados (re-enviar SENSOR_MASK|L|1 si hace falta)')
+            # Sin SAVE: lo de la flash no se tocó, solo hay que devolverle a la RAM
+            # lo que la rutina cambió y no llegó a guardar.
+            if not yawSaved:
+                self.sendInstruction(robotIP, [f'NAV_CONFIG|YAW_SCALE|{prevYawScale:.4f}'], False)
+                print(f'[Calib] yaw_scale restaurado a {prevYawScale:.4f}')
+            if not pprSaved:
+                self.sendInstruction(robotIP, [f'SETPPR|{prevPPR:.2f}|TEMP'], False)
+                print(f'[Calib] PPR restaurado a {prevPPR:.2f}')
+            self.sendInstruction(robotIP, ['CONFIG|DEBUG|0'], False)
             self._calib = None
 
 
