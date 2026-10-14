@@ -114,15 +114,20 @@ void SetupIMU() {
 		return;
 	}
 
-	success &= (imu.enableDMPSensor(INV_ICM20948_SENSOR_ROTATION_VECTOR) == ICM_20948_Stat_Ok);
-	success &= (imu.enableDMPSensor(INV_ICM20948_SENSOR_ACCELEROMETER)   == ICM_20948_Stat_Ok);
+	// Cuaternion de 6 ejes (gyro + acelerometro), sin magnetometro. Con el de 9
+	// ejes la brujula arrastraba el yaw segun el rumbo: en la arena hay hierro y
+	// motores, y el 13-10 la camara midio giros de 180 que la IMU daba por
+	// buenos con 55-80° de error en Atta_3, siempre arrancando hacia ~258°.
+	// Todo el firmware usa el yaw en diferencias, asi que no hace falta norte.
+	success &= (imu.enableDMPSensor(INV_ICM20948_SENSOR_GAME_ROTATION_VECTOR) == ICM_20948_Stat_Ok);
+	success &= (imu.enableDMPSensor(INV_ICM20948_SENSOR_ACCELEROMETER)        == ICM_20948_Stat_Ok);
 
 	if (!success) {
 		DebugSerialPrintln("ERROR: Falló habilitando sensores DMP");
 		return;
 	}
 
-	success &= (imu.setDMPODRrate(DMP_ODR_Reg_Quat9, 1) == ICM_20948_Stat_Ok);
+	success &= (imu.setDMPODRrate(DMP_ODR_Reg_Quat6, 1) == ICM_20948_Stat_Ok);
 	success &= (imu.setDMPODRrate(DMP_ODR_Reg_Accel, 1) == ICM_20948_Stat_Ok);
 	success &= (imu.enableFIFO()  == ICM_20948_Stat_Ok);
 	success &= (imu.enableDMP()   == ICM_20948_Stat_Ok);
@@ -207,10 +212,10 @@ void LeerYaw() {
 			break;
 		}
 
-		if ((data.header & DMP_header_bitmap_Quat9) > 0) {
-			q1 = ((double)data.Quat9.Data.Q1) / dmpQuaternionScale;
-			q2 = ((double)data.Quat9.Data.Q2) / dmpQuaternionScale;
-			q3 = ((double)data.Quat9.Data.Q3) / dmpQuaternionScale;
+		if ((data.header & DMP_header_bitmap_Quat6) > 0) {
+			q1 = ((double)data.Quat6.Data.Q1) / dmpQuaternionScale;
+			q2 = ((double)data.Quat6.Data.Q2) / dmpQuaternionScale;
+			q3 = ((double)data.Quat6.Data.Q3) / dmpQuaternionScale;
 			gotQuaternion = true;
 		}
 
@@ -227,7 +232,9 @@ void LeerYaw() {
 	}
 
 	if (gotQuaternion) {
-		double q0 = sqrt(1.0 - ((q1 * q1) + (q2 * q2) + (q3 * q3)));
+		// El redondeo de Q30 puede dejar la suma apenas sobre 1: sin el max,
+		// sqrt devuelve NaN y el yaw queda envenenado hasta el reinicio.
+		double q0 = sqrt(max(0.0, 1.0 - ((q1 * q1) + (q2 * q2) + (q3 * q3))));
 		double sinYawTerm = +2.0 * (q0 * q3 + q1 * q2);
 		double cosYawTerm = +1.0 - 2.0 * (q2 * q2 + q3 * q3);
 		yaw = fmod(-atan2(sinYawTerm, cosYawTerm) * RAD_TO_DEG + yawFrameOffsetDeg,

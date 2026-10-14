@@ -102,7 +102,8 @@ float millimetersPerPulse = wheelCircumference / pulsesPerRev;
 // Los dos se ajustan en vivo desde la Base y se persisten: la media distancia
 // entre ruedas con NAV_CONFIG|WHEEL_DIST y la escala del gyro con
 // NAV_CONFIG|YAW_SCALE|x|SAVE. yawScale es la razon entre el giro fisico y el
-// que reporta la IMU, calibrada contra ArUco; se midio hasta ±2.4% por robot.
+// que reporta la IMU, calibrada contra ArUco; se midio hasta ±2.4% por robot,
+// pero con el DMP de 9 ejes: desde el paso a 6 ejes hay que recalibrarla.
 float centerToWheelDistance = 41.5;
 float yawScale = 1.0f;
 
@@ -497,15 +498,18 @@ float imuTurnTargetDeg = 0.0f;
 unsigned long imuTurnSettleUntil = 0;
 
 // Constantes del giro asistido, todas medidas contra el ArUco:
-//   BrakeLead      cortar motores 3° antes, que la inercia (coast de 2-12°)
-//                  completa el giro;
+//   BrakeLead      cortar motores antes y que la inercia complete el giro; el
+//                  coast medido en 66 giros reales (Atta 1,2,3,4,7, ago-oct
+//                  2026) tiene mediana 0.5° y p90 1.3-2.2°. Con el 3° de
+//                  antes todos los giros quedaban ~2.5° cortos, bajo la
+//                  tolerancia, y nunca se corregian;
 //   SettleMs       ventana para que ese coast termine antes de verificar;
 //   Tolerance      residuo bajo el cual el giro se da por bueno;
 //   MaxCorrections tope de correcciones por giro, para no perseguir el ruido
 //                  del gyro indefinidamente.
 // La corrección del residuo se hace SIN brake-lead (imuTurnIsCorrection): en
 // arcos chicos el coast reservado se comería la corrección entera.
-const float imuTurnBrakeLead = 3.0f;
+const float imuTurnBrakeLead = 0.5f;
 const unsigned long imuTurnSettleMs = 400;
 const float imuTurnTolerance = 3.0f;
 const int imuTurnMaxCorrections = 4;
