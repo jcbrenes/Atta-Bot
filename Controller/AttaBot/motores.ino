@@ -148,12 +148,18 @@ void SearchEvadeAndResume() {
 // Aplica un PWM con signo a cada rueda a traves del puente H.
 //
 // El signo elige el par de pines (adelante o atras); con cero en las dos ruedas
-// el robot frena.
+// el robot frena. Los valores llegan en la escala logica (pwm_resolution) y aca
+// se bajan a la del pin (pwm_out_resolution).
 //
 // @param leftWheelPWM PWM de la rueda izquierda; negativo es hacia atras.
 // @param rightWheelPWM PWM de la rueda derecha; negativo es hacia atras.
 //******************************************************************************
 void ConfigureHBridge(int leftWheelPWM, int rightWheelPWM) {
+	leftWheelPWM  = (leftWheelPWM >= 0) ? (leftWheelPWM >> pwmOutShift)
+	                                    : -(-leftWheelPWM >> pwmOutShift);
+	rightWheelPWM = (rightWheelPWM >= 0) ? (rightWheelPWM >> pwmOutShift)
+	                                     : -(-rightWheelPWM >> pwmOutShift);
+
 	if (leftWheelPWM >= 0) {
 		ledcWrite(leftMotorBackward, 0);
 		ledcWrite(leftMotorForward, leftWheelPWM);

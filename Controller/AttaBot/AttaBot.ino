@@ -57,8 +57,14 @@ bool serialReply = false;
 #define AD0_VAL 1
 #define NUM_LEDS 1
 
-#define pwm_freq 1000
+// Los motores van a 20 kHz, fuera del rango audible: a 1 kHz zumbaban. A esa
+// frecuencia el LEDC da como mucho 11 bits (frecuencia x 2^bits <= 80 MHz), pero
+// el PID, sus ganancias guardadas en NVS, el piso de minPWMValue y el SELFTEST
+// estan todos en cuentas de 14 bits. Por eso el firmware sigue pensando en 14
+// bits (pwm_resolution) y solo ConfigureHBridge baja el valor a los 11 del pin.
+#define pwm_freq 20000
 #define pwm_resolution 14
+#define pwm_out_resolution 11
 
 // ============================================================================
 // CONSTANTES DEL SISTEMA
@@ -150,6 +156,8 @@ const int speedReductionThreshold = 16;
 
 // Control PID
 const int maxPWMValue = (1 << pwm_resolution) - 1;
+// Bits que se descartan al pasar del PWM logico al del pin.
+const int pwmOutShift = pwm_resolution - pwm_out_resolution;
 // Fraccion del PWM maximo por debajo de la cual los motores no arrancan.
 const double minPwmFraction = 0.20;
 const int minPWMValue = maxPWMValue * minPwmFraction;
@@ -928,7 +936,7 @@ void UpdateMillimetersPerPulse() {
 //     encendiendo a la vez, todos pedian IP en el mismo instante y el AP dejaba
 //     afuera a alguno.
 //   - El reloj del LEDC se fija en APB antes de tomar cualquier canal (despues
-//     la llamada falla). Los motores a 1 kHz y 14 bits necesitan esa fuente, y
+//     la llamada falla). Los motores a 20 kHz y 11 bits necesitan esa fuente, y
 //     el reloj lo comparten los cuatro timers: heredarlo de otro periferico
 //     dejaba a los motores sin PWM. Para verificar la frecuencia real hay que
 //     darle al canal un duty minimo (pwmProbeDuty), porque ledcReadFreq devuelve
@@ -964,22 +972,23 @@ void setup() {
 	}
 
 	DebugSerialPrintln("[3] Inicializando motores PWM...");
-	bool pwmOk = ledcAttach(leftMotorForward,  pwm_freq, pwm_resolution)
-	           & ledcAttach(leftMotorBackward,  pwm_freq, pwm_resolution)
-	           & ledcAttach(rightMotorForward,  pwm_freq, pwm_resolution)
-	           & ledcAttach(rightMotorBackward, pwm_freq, pwm_resolution);
+	bool pwmOk = ledcAttach(leftMotorForward,  pwm_freq, pwm_out_resolution)
+	           & ledcAttach(leftMotorBackward,  pwm_freq, pwm_out_resolution)
+	           & ledcAttach(rightMotorForward,  pwm_freq, pwm_out_resolution)
+	           & ledcAttach(rightMotorBackward, pwm_freq, pwm_out_resolution);
 	if (!pwmOk) {
 		DebugSerialPrintf("[3] ERROR: ledcAttach falló — freq=%d res=%d "
 		                  "incompatibles, o algo más se quedó con el "
 		                  "reloj del LEDC (ver nota en [2])\n",
-		                  pwm_freq, pwm_resolution);
+		                  pwm_freq, pwm_out_resolution);
 	}
 	ledcWrite(leftMotorForward, pwmProbeDuty);
 	uint32_t realPwmFreq = ledcReadFreq(leftMotorForward);
 	ledcWrite(leftMotorForward, 0);
-	DebugSerialPrintf("[3] Motores PWM: %dHz %d-bit (max=%d) %s — real=%uHz\n",
-	                  pwm_freq, pwm_resolution, maxPWMValue, pwmOk ? "OK" : "FALLO",
-	                  realPwmFreq);
+	DebugSerialPrintf("[3] Motores PWM: %dHz %d-bit en el pin, %d-bit logico "
+	                  "(max=%d) %s — real=%uHz\n",
+	                  pwm_freq, pwm_out_resolution, pwm_resolution, maxPWMValue,
+	                  pwmOk ? "OK" : "FALLO", realPwmFreq);
 
 	DebugSerialPrintln("[4] Inicializando I2C...");
 	Wire.begin();

@@ -133,7 +133,7 @@ en el arranque por serie.
 ### El PWM de los motores necesita el reloj APB
 
 Los cuatro timers low-speed del LEDC **comparten un solo mux de reloj**. Los
-motores van a 1 kHz / 14 bit, o sea 16.384 MHz de fuente, y eso sólo sale de APB
+motores van a 20 kHz / 11 bit, o sea 40.96 MHz de fuente, y eso sólo sale de APB
 (80 MHz). Si otro periférico se queda con un reloj lento, los `ledcAttach()` de
 los motores fallan y **las ruedas no reciben PWM: el robot no gira ni avanza**.
 
@@ -152,7 +152,7 @@ primero. Si se monta un servo u otro periférico PWM:
 Para verificarlo sin destapar nada, mirá el arranque por serie:
 
 ```
-[3] Motores PWM: 1000Hz 14-bit (max=16383) OK — real=1000Hz
+[3] Motores PWM: 20000Hz 11-bit en el pin, 14-bit logico (max=16383) OK — real=20000Hz
 ```
 
 `FALLO`, o un `real=` distinto de 1000 Hz, es exactamente este problema.
