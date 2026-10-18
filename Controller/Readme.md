@@ -155,7 +155,7 @@ Para verificarlo sin destapar nada, mirá el arranque por serie:
 [3] Motores PWM: 20000Hz 11-bit en el pin, 14-bit logico (max=16383) OK — real=20000Hz
 ```
 
-`FALLO`, o un `real=` distinto de 1000 Hz, es exactamente este problema.
+`FALLO`, o un `real=` distinto de 20000 Hz, es exactamente este problema.
 
 ### FastLED secuestra `radians()` — no la uses en este sketch
 

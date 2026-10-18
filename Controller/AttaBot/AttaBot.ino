@@ -380,7 +380,11 @@ SearchState search;
 
 // SEARCH_OBJECT: PWM de aproximación lenta, umbral de readProximity() a partir
 // del cual el objeto está al alcance, y tope de la fase de acercamiento.
-const int searchCreepPwm = 70;
+// El PWM va como fracción del máximo lógico, apenas arriba de minPwmFraction:
+// el 70 fijo de antes eran 70/255 pensados en 8 bits, que en la escala de 14
+// bits daban 0,4 % de duty y el robot no se movía.
+const double searchCreepFraction = 0.27;
+const int searchCreepPwm = maxPWMValue * searchCreepFraction;
 const uint8_t searchProxNear = 180;
 const unsigned long searchApproachTimeoutMs = 6000;
 // Maniobra con la que la busqueda se aleja de un candidato descartado: giro a un
