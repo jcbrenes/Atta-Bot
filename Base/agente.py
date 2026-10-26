@@ -38,8 +38,13 @@ Uso suelto (sin Base, para probar):
 
 from __future__ import annotations
 
+import atexit
 import json
+import os
 import re
+import shutil
+import subprocess
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -57,6 +62,13 @@ NUM_CTX = 2048
 # Y aun así Ollama dejaba 5 capas afuera por estimar de más. Forzadas las 29
 # usa 1.4 de 2 GB y genera a 25 tokens/s con Webots corriendo (2-3 s por orden).
 NUM_GPU = 99
+# Ollama no queda corriendo de fondo: la primera orden lo levanta y se apaga
+# con la Base. Corre como el usuario, así que los modelos van en una carpeta
+# suya; desde Ollama 0.40 el server escribe en la carpeta de modelos al arrancar
+# y con la del servicio (/var/lib/ollama) todo respondía 500.
+MODELOS_DIR = os.path.expanduser('~/.ollama/models')
+ARRANQUE_S = 15
+_servidor: subprocess.Popen | None = None
 
 # Subconjunto del esquema que ve el modelo. BASE.CONGREGATION y BASE.FORMATION
 # en lugar de sus pares del firmware: esos piden índice de seguidor, que el
@@ -371,6 +383,53 @@ def describir(destino: str, instruccion: str) -> str:
     return f'{destino}.{instruccion}'
 
 
+def _responde(url: str) -> bool:
+    try:
+        with urllib.request.urlopen(f'{url}/api/version', timeout=1):
+            return True
+    except (urllib.error.URLError, TimeoutError, ConnectionError):
+        return False
+
+
+def _apagar_servidor() -> None:
+    if _servidor and _servidor.poll() is None:
+        _servidor.terminate()
+        try:
+            _servidor.wait(5)
+        except subprocess.TimeoutExpired:
+            _servidor.kill()
+
+
+def levantar_ollama(url: str = OLLAMA_URL) -> None:
+    """Levanta `ollama serve` si no hay uno respondiendo en `url`.
+
+    El server lanzado acá se apaga al salir del proceso (atexit). Si ya había
+    uno corriendo, se usa ese y no se toca. Lanza ConnectionError si no arranca.
+    """
+    global _servidor
+    if _responde(url):
+        return
+    if _servidor is None or _servidor.poll() is not None:
+        ollama = shutil.which('ollama')
+        if not ollama:
+            raise ConnectionError('No está instalado ollama (no aparece en el PATH).')
+        entorno = dict(os.environ, OLLAMA_MODELS=MODELOS_DIR,
+                       OLLAMA_HOST=url.split('://', 1)[-1])
+        _servidor = subprocess.Popen([ollama, 'serve'], env=entorno,
+                                     stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        atexit.register(_apagar_servidor)
+    limite = time.time() + ARRANQUE_S
+    while time.time() < limite:
+        if _responde(url):
+            return
+        if _servidor.poll() is not None:
+            break
+        time.sleep(0.3)
+    raise ConnectionError(f'ollama serve no arrancó en {url}. Probalo a mano con:\n'
+                          f'  OLLAMA_MODELS={MODELOS_DIR} ollama serve')
+
+
 def _post(url: str, ruta: str, cuerpo: dict[str, Any]) -> dict[str, Any]:
     req = urllib.request.Request(f'{url}{ruta}', json.dumps(cuerpo).encode(),
                                  {'Content-Type': 'application/json'})
@@ -381,8 +440,7 @@ def _post(url: str, ruta: str, cuerpo: dict[str, Any]) -> dict[str, Any]:
         raise ConnectionError(f'Ollama respondió {e.code}: {e.read().decode()[:200]}') from e
     except (urllib.error.URLError, TimeoutError) as e:
         raise ConnectionError(
-            f'Ollama no responde en {url} ({e}). Levantalo con:\n'
-            '  OLLAMA_MODELS=/var/lib/ollama ollama serve') from e
+            f'Ollama no responde en {url} ({e}).') from e
 
 
 def _crudo_qwen(url: str, cuerpo: dict[str, Any]) -> str:
@@ -417,10 +475,9 @@ def proponer(frase: str, ids: list[str],
     `poses` es {id: (x, y, ángulo)} o None si el robot no se ve; va en el
     mensaje del usuario para que el modelo pueda resolver 'el más cercano' o
     'al centro'. `arena` es (ancho, alto) en mm para rechazar destinos fuera.
-    Lanza ConnectionError si Ollama no responde.
+    Levanta Ollama si no está corriendo. Lanza ConnectionError si no responde.
     """
-    import time
-
+    levantar_ollama(url)
     frase = normalizar(frase)
     estado = []
     if arena:

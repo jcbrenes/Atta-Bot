@@ -43,7 +43,7 @@
                 "mm_per_px": 2.0
         },
         "udp_communication": {
-                "base_ip": "192.168.1.119",
+                "base_ip": "192.168.1.10",
                 "broadcast_ip": "192.168.1.255",
                 "port": 6060,
                 "network_interface": "wlan0",
