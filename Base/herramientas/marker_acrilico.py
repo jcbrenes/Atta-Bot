@@ -18,7 +18,7 @@ Por cada marker id genera dos archivos en Base/markers_svg/:
 Geometría (DICT_4X4_50): 4x4 datos + borde negro = 6x6 módulos.
   --size 80  →  módulo = 13.333mm, base blanca = 106.667mm
 
-⚠ AVISOS:
+Aviso: AVISOS:
   - El script detecta celdas negras "isla" (sin conexión al borde): esas piezas
     quedan SUELTAS al calar la capa negra y hay que pegarlas una por una.
   - Al desplegar los markers de 80mm: cambiar marker_size_mm de 100 → 80 en
@@ -292,7 +292,7 @@ def main():
         print(f"\nCapas negras (acrílico negro mate 1.5mm): {path}")
         print(f"Tamaño requerido: {w:.0f} x {h:.0f} mm")
         for markerId, cells in islands.items():
-            print(f"  ⚠ marker {markerId}: {len(cells)} celda(s) SUELTA(S) al "
+            print(f"  Aviso: marker {markerId}: {len(cells)} celda(s) SUELTA(S) al "
                   f"calar — recogerla y pegarla en su lugar")
         print("Base blanca: la tapa de Chassis/2D_Files/planosCorte_3mm.DXF "
               "cortada en acrílico\nblanco mate de 1.5mm. Las dos capas suman "
@@ -305,7 +305,7 @@ def main():
         print(f"Tamaño requerido: {w:.0f} x {h:.0f} mm "
               f"(si tu lámina es menor, generá subconjuntos de ids)")
         for markerId, cells in islands.items():
-            print(f"  ⚠ marker {markerId}: {len(cells)} celda(s) SUELTA(S) al "
+            print(f"  Aviso: marker {markerId}: {len(cells)} celda(s) SUELTA(S) al "
                   f"calar {cells} — recogerlas de la cama y pegarlas aparte")
         print("Antes de mandar a cortar: revisar en Inkscape, unir huecos "
               "adyacentes con Trayecto→Unión,\ny convertir los textos azules a "
@@ -314,7 +314,7 @@ def main():
 
     for markerId in a.ids:
         islands = generateMarker(markerId, a.size)
-        note = (f"⚠ {len(islands)} celda(s) negra(s) SUELTA(S) al calar: {islands}"
+        note = (f"Aviso: {len(islands)} celda(s) negra(s) SUELTA(S) al calar: {islands}"
                 if islands else "ok (capa negra en una sola pieza)")
         print(f"  marker {markerId}: {note}")
 

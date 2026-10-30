@@ -993,7 +993,7 @@ def run_campaign(a):
     """
     manifest = load_manifest(a.campaign)
     if not manifest:
-        print(f'✗ Manifiesto vacío o ilegible: {a.campaign}')
+        print(f'Error: Manifiesto vacío o ilegible: {a.campaign}')
         return
     available = {tag: (pos, con) for tag, pos, con
                  in find_sessions(os.path.dirname(os.path.abspath(a.campaign)))}
@@ -1079,10 +1079,10 @@ def run_campaign(a):
         series_by_scen.setdefault(sc, []).append(m['series'])
 
     if missing:
-        print(f'⚠ {len(missing)} corrida(s) del manifiesto sin log utilizable: '
+        print(f'Aviso: {len(missing)} corrida(s) del manifiesto sin log utilizable: '
               f'{", ".join(missing[:5])}{" …" if len(missing) > 5 else ""}')
     if not runs:
-        print('✗ Ninguna corrida utilizable.')
+        print('Error: Ninguna corrida utilizable.')
         return
 
     order = sorted({r['scenario'] for r in runs})
@@ -1977,7 +1977,7 @@ def run_vis(sessions, a):
                     for r in ekf.get(rid, [])
                     if r['ex'] is not None and r['age'] <= 0.6]
             err = f'{_median(errs):.0f}mm' if len(errs) >= 20 else '—'
-            marca = '  ⚠' if v['vis_pct'] < 85 else ''
+            marca = '  (!)' if v['vis_pct'] < 85 else ''
             print(f'  Atta_{rid:<2}{v["vis_pct"]:>8.0f}%{v["gaps"]:>8}'
                   f'{v["gap_max_s"]:>11.1f}s{err:>10}{marca}')
 

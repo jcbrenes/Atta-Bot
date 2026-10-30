@@ -91,7 +91,7 @@ def load_net():
         return u.get('broadcast_ip', '255.255.255.255'), int(u.get('port', 6060)), \
             u.get('network_interface')
     except Exception as e:
-        print(f'⚠ No pude leer {CONFIG} ({e}); usando defaults.')
+        print(f'Aviso: No pude leer {CONFIG} ({e}); usando defaults.')
         return '255.255.255.255', 6060, None
 
 
@@ -113,7 +113,7 @@ def make_socket(port, interface):
     try:
         s.bind(('', port))
     except OSError as e:
-        sys.exit(f'✗ No pude tomar el puerto {port} ({e}).\n'
+        sys.exit(f'Error: No pude tomar el puerto {port} ({e}).\n'
                  f'  ¿La base sigue corriendo? Cerrala (escribí BREAK) y reintentá.')
     s.settimeout(0.25)
     return s
@@ -136,7 +136,7 @@ class SerialLink:
         try:
             self.ser.open()
         except serial.SerialException as e:
-            sys.exit(f'✗ No pude abrir {port} ({e}).')
+            sys.exit(f'Error: No pude abrir {port} ({e}).')
         self.timeout = 0.25
 
     def settimeout(self, t):
@@ -335,7 +335,7 @@ def guided(sock, target, port, libre_s, obst_s, countdown, apply):
     print(f'  muestreando {libre_s:.0f}s…')
     libre = sample(sock, target, port, libre_s)
     if not libre:
-        sys.exit('✗ Sin respuesta del robot. ¿IP correcta? ¿base cerrada? ¿robot encendido/en WiFi?')
+        sys.exit('Error: Sin respuesta del robot. ¿IP correcta? ¿base cerrada? ¿robot encendido/en WiFi?')
     ip = _pick_ip(libre, target)
     a = libre[ip]
     n = max(a['n'], 1)
@@ -408,8 +408,8 @@ def _report(phantom_frac, responds, sock, target, port, apply):
                 a = chk[ip]
                 nn = max(a['n'], 1)
                 left = [tag for l, tag in CHANNELS if l in masks and a[l] / nn > 0.2]
-                print('  ✓ Máscaras aplicadas.' +
-                      (f' ⚠ Aún activo: {left}' if left else ' Fantasmas silenciados.'))
+                print('  Máscaras aplicadas.' +
+                      (f' Aviso: Aún activo: {left}' if left else ' Fantasmas silenciados.'))
             print('  Nota: las máscaras viven en RAM del robot — si lo reiniciás/apagás se pierden;'
                   ' re-enviá desde la base tras un power-cycle.')
         else:
@@ -473,7 +473,7 @@ def central_calibrate(sock, target, port, libre_s, obst_s, countdown, apply):
     _countdown('PASO 1/2 · LIBRE — despejá TODO el frente del robot.', countdown)
     libre = _sample_prox(sock, target, port, libre_s, 'LIBRE ')
     if not libre:
-        sys.exit('✗ El robot no reporta «Prox:» — tiene firmware viejo.\n'
+        sys.exit('Error: El robot no reporta «Prox:» — tiene firmware viejo.\n'
                  '  Flasheá (OTA) el AttaBot.ino actual y reintentá.')
 
     _countdown('\nPASO 2/2 · OBSTÁCULO — poné la caja a la distancia a la que '
@@ -487,10 +487,10 @@ def central_calibrate(sock, target, port, libre_s, obst_s, countdown, apply):
         print(f'  OBSTÁCULO: mín={min(obst)}  p05={obst_lo}  mediana={_pct(obst, 0.5)}')
 
     if not obst or obst_lo is None:
-        print('\n⚠ Sin lecturas con obstáculo — no puedo recomendar umbral.')
+        print('\nAviso: Sin lecturas con obstáculo — no puedo recomendar umbral.')
         return
     if obst_lo <= noise_hi + 2:
-        print(f'\n⚠ Los rangos se SOLAPAN (ruido≈{noise_hi}, obstáculo≈{obst_lo}): a esa '
+        print(f'\nAviso: Los rangos se SOLAPAN (ruido≈{noise_hi}, obstáculo≈{obst_lo}): a esa '
               'distancia\n  el APDS no distingue. Acercá el objetivo de disparo o usá '
               'objetos más reflectivos.')
         return
@@ -506,7 +506,7 @@ def central_calibrate(sock, target, port, libre_s, obst_s, countdown, apply):
         drain(sock)
         chk = sample(sock, target, port, 1.0)
         ip = _pick_ip(chk, target) if chk else None
-        print(f'  ✓ Enviado SENSOR_THRESHOLD|C|{rec}|SAVE (persiste en NVS).')
+        print(f'  Enviado SENSOR_THRESHOLD|C|{rec}|SAVE (persiste en NVS).')
         if ip and chk[ip]['n']:
             print(f'    Verificación: C activo {chk[ip]["C"] / chk[ip]["n"] * 100:.0f}% '
                   'del tiempo con el frente como esté ahora.')
@@ -561,7 +561,7 @@ def pot_calibrate(sock, target, port, channel):
                 flips.popleft()
             bar = '██████████' if state else '░░░░░░░░░░'
             lbl = 'DETECTA (LOW) ' if state else 'libre   (HIGH)'
-            stab = f'⚠ TITILA ({len(flips)}/2s)' if len(flips) >= 4 else 'estable       '
+            stab = f'Aviso: TITILA ({len(flips)}/2s)' if len(flips) >= 4 else 'estable       '
             print(f'\r  {tag} {bar} {lbl}  {stab}', end='', flush=True)
     except KeyboardInterrupt:
         print('\n')
@@ -653,7 +653,7 @@ def _position_with_prox(sock, target, port, prompt, secs):
         elif cp:
             prox = int(cp.group(1))
         ptxt = str(prox) if prox is not None else '?'
-        marca = '✓ en rango' if (prox or 0) >= SEARCH_PROX_NEAR else '… acercá  '
+        marca = 'en rango' if (prox or 0) >= SEARCH_PROX_NEAR else '… acercá  '
         left = secs - (time.time() - t0)
         print(f'\r  prox={ptxt:>4} (objetivo ≥{SEARCH_PROX_NEAR}) {marca}  '
               f'empieza en {left:3.0f}s', end='', flush=True)
@@ -714,7 +714,7 @@ def _leer_k_del_robot(sock, target, port):
             FW_COLOR_K = float(m.group(1))
             print(f'k del robot: {FW_COLOR_K:.2f}')
             return
-    print(f'⚠ El robot no contestó COLOR_K (¿firmware viejo?): uso k={FW_COLOR_K}.')
+    print(f'Aviso: El robot no contestó COLOR_K (¿firmware viejo?): uso k={FW_COLOR_K}.')
 
 
 def color_calibrate(sock, target, port, classes, samples, countdown, robot=None):
@@ -747,17 +747,17 @@ def color_calibrate(sock, target, port, classes, samples, countdown, robot=None)
         while (prox or 0) < SEARCH_PROX_NEAR:
             prox = _position_with_prox(
                 sock, target, port,
-                f'  ⚠ prox={prox}: más cerca, hasta «✓ en rango».', countdown)
+                f'  Aviso: prox={prox}: más cerca, hasta «en rango».', countdown)
         proxs[name] = prox
         drain(sock)
         vals = _sample_color(sock, target, port, samples, f'{name.upper():6s}',
                              wb_obs)
         if vals is None:
-            sys.exit('✗ El robot responde «APDS9960 no disponible»: el sensor no\n'
+            sys.exit('Error: El robot responde «APDS9960 no disponible»: el sensor no\n'
                      '  arrancó. Revisá el cableado I²C — el escaneo del setup debe\n'
                      '  ver la dirección 0x39.')
         if not vals:
-            sys.exit(f'✗ Sin respuestas COLOR: para {name}. ¿Firmware sin COLOR_READ?\n'
+            sys.exit(f'Error: Sin respuestas COLOR: para {name}. ¿Firmware sin COLOR_READ?\n'
                      '  Flasheá (OTA) el AttaBot.ino actual y reintentá.')
         data[name] = vals
 
@@ -801,7 +801,7 @@ def white_balance(sock, target, port, countdown):
         '\nPoné el patrón NEUTRO (hoja blanca doblada) frente al sensor, con la luz de la arena.',
         countdown)
     if (prox or 0) < SEARCH_PROX_NEAR:
-        sys.exit(f'✗ prox={prox} < {SEARCH_PROX_NEAR}: el patrón quedaría medido a '
+        sys.exit(f'Error: prox={prox} < {SEARCH_PROX_NEAR}: el patrón quedaría medido a '
                  'otra distancia que la de lectura. Acercalo y repetí.')
     drain(sock)
     send(sock, target, port, 'COLOR_WB')
@@ -814,7 +814,7 @@ def white_balance(sock, target, port, countdown):
             continue
         if 'COLOR_WB:' in msg:
             resp = msg[msg.index('COLOR_WB:'):]
-    print(f'  {resp or "✗ sin respuesta a COLOR_WB"}')
+    print(f'  {resp or "Error: sin respuesta a COLOR_WB"}')
     if not resp or 'GUARDADO' not in resp:
         sys.exit(1)
     # Verificación: sobre el mismo patrón los normalizados tienen que dar ≈1.
@@ -822,14 +822,14 @@ def white_balance(sock, target, port, countdown):
     vals = _sample_color(sock, target, port, 5, 'VERIF ', wb_obs)
     wb = _balance_blancos(wb_obs)
     if not vals or not wb:
-        sys.exit('✗ COLOR_READ no devolvió norm=: el balance no quedó puesto.')
+        sys.exit('Error: COLOR_READ no devolvió norm=: el balance no quedó puesto.')
     # MatchColor compara razones entre canales: el brillo se cancela y lo que
     # cuenta es el tono. Se mide cada norm contra el promedio de los tres.
     norms = [_normalizar(v, wb) for v in vals]
     tono = max(abs(x / (sum(n) / 3) - 1) for n in norms for x in n)
     brillo = [sum(n) / 3 for n in norms]
     print(f'  norm sobre el patrón: desvío de tono {tono:.1%} '
-          f'{"✓" if tono < 0.05 else "⚠ revisá: la luz cambió de color"}'
+          f'{"ok" if tono < 0.05 else "Aviso: revisá: la luz cambió de color"}'
           f'  (brillo {min(brillo):.2f}-{max(brillo):.2f}, no afecta)')
 
 
@@ -840,7 +840,7 @@ def _color_report(data, fondo, classes, wb=None):
               f'B/{wb[2]:.0f} — la clasificación usa los canales normalizados,')
         print('  como MatchColor. Las medianas de abajo siguen siendo crudas.')
     else:
-        print('  ⚠ El robot NO tiene balance de blancos (COLOR_WB): el firmware '
+        print('  Aviso: El robot NO tiene balance de blancos (COLOR_WB): el firmware '
               'compara\n    crudo, y el sesgo de fábrica de cada sensor entra '
               'entero en la regla.')
     for name in classes:
@@ -859,10 +859,10 @@ def _color_report(data, fondo, classes, wb=None):
     todas = [v for vals in data.values() for v in vals] + list(fondo)
     oscuras = sum(1 for v in todas if v[3] < FW_CLEAR_MIN)
     if oscuras:
-        print(f'\n  ⚠ {oscuras}/{len(todas)} lecturas con C < {FW_CLEAR_MIN}: el firmware '
+        print(f'\n  Aviso: {oscuras}/{len(todas)} lecturas con C < {FW_CLEAR_MIN}: el firmware '
               'las descarta por\n    oscuras. Más luz sobre la arena o el objeto más cerca.')
     if any(v[3] >= 65535 for v in todas):
-        print('\n  ⚠ Canal claro SATURADO (65535): bajá la ganancia o la luz, las '
+        print('\n  Aviso: Canal claro SATURADO (65535): bajá la ganancia o la luz, las '
               'proporciones\n    entre canales dejan de ser fiables al tope de escala.')
 
     # La prueba que importa: qué haría el firmware TAL CUAL está hoy.
@@ -902,7 +902,7 @@ def _color_report(data, fondo, classes, wb=None):
     for name in classes:
         vals = validas[name]
         if not vals:
-            print(f'  {name.upper():6s}: ✗ las {len(data[name])} lecturas se descartan '
+            print(f'  {name.upper():6s}: Error: las {len(data[name])} lecturas se descartan '
                   f'por C < {FW_CLEAR_MIN} (muy oscuro).\n          El color ni se llega '
                   'a evaluar: subí la luz o acercá el objeto.')
             continue
@@ -913,19 +913,19 @@ def _color_report(data, fondo, classes, wb=None):
         cruce = max((_discriminant(name, *_normalizar(v, wb)) for v in ajenas),
                     default=0.0)
         if cruce >= peor:
-            print(f'  {name.upper():6s}: ✗ NO SEPARABLE — alguna lectura ajena '
+            print(f'  {name.upper():6s}: Error: NO SEPARABLE — alguna lectura ajena '
                   f'({cruce:.2f}) parece más\n          {name} que la peor propia '
                   f'({peor:.2f}). Ningún k arregla esto: cambiá\n          el objeto, '
                   'la luz, o clasificá por proporción normalizada.')
             continue
         rec = (cruce + peor) / 2
         if cruce < FW_COLOR_K < peor:
-            print(f'  {name.upper():6s}: ✓ separable — k válido en ({cruce:.2f}, '
+            print(f'  {name.upper():6s}: separable — k válido en ({cruce:.2f}, '
                   f'{peor:.2f}); el {FW_COLOR_K} del firmware cae adentro.{nota}')
         else:
             lado = 'muy bajo (deja pasar ajenas)' if FW_COLOR_K <= cruce else \
                    'muy alto (rechaza propias)'
-            print(f'  {name.upper():6s}: ⚠ separable pero el {FW_COLOR_K} del firmware es '
+            print(f'  {name.upper():6s}: Aviso: separable pero el {FW_COLOR_K} del firmware es '
                   f'{lado}.\n          k válido en ({cruce:.2f}, {peor:.2f}) → '
                   f'recomendado {rec:.2f}{nota}')
 
@@ -970,7 +970,7 @@ def motors(sock, target, port, pct):
             break
 
     if len(fases) < 3:
-        print('\n✗ El robot no completó el test (¿firmware sin SELFTEST? '
+        print('\nError: El robot no completó el test (¿firmware sin SELFTEST? '
               '¿IP correcta?).')
         return
 
@@ -985,7 +985,7 @@ def motors(sock, target, port, pct):
                 return f'{nombre}: ENCODER MUERTO — el motor empuja (IMU {dyaw:+.0f}°) pero no cuenta'
             return f'{nombre}: MOTOR MUERTO — sin pulsos y sin giro ({dyaw:+.0f}°)'
         if abs(ajenos) > abs(propios) * 0.4:
-            return (f'{nombre}: ⚠ el otro encoder también contó '
+            return (f'{nombre}: Aviso: el otro encoder también contó '
                     f'({propios} vs {ajenos}) — revisá cableado cruzado')
         return f'{nombre}: ok ({propios} pulsos, IMU {dyaw:+.0f}°)'
 
@@ -996,14 +996,14 @@ def motors(sock, target, port, pct):
         ratio = min(abs(bi), abs(bd)) / max(abs(bi), abs(bd))
         flojo = 'izquierdo' if abs(bi) < abs(bd) else 'derecho'
         if ratio < 0.75:
-            print(f'  AMBAS: ⚠ DESBALANCE {ratio*100:.0f}% — el motor {flojo} '
+            print(f'  AMBAS: Aviso: DESBALANCE {ratio*100:.0f}% — el motor {flojo} '
                   f'rinde menos ({bi} vs {bd}); el robot se irá de lado al avanzar')
         elif abs(byaw) > 12:
-            print(f'  AMBAS: ⚠ avanza torcido (IMU {byaw:+.0f}° en línea recta)')
+            print(f'  AMBAS: Aviso: avanza torcido (IMU {byaw:+.0f}° en línea recta)')
         else:
             print(f'  AMBAS: ok ({bi} vs {bd}, desvío {byaw:+.0f}°)')
     else:
-        print(f'  AMBAS: ✗ no avanzó ({bi} vs {bd})')
+        print(f'  AMBAS: Error: no avanzó ({bi} vs {bd})')
 
 
 def main():
@@ -1075,7 +1075,7 @@ def main():
             target = next(iter(found))  # enfocá el único que respondió
             print(f'Enfocando {target}.')
     else:
-        print('⚠ Nadie respondió todavía (seguirá intentando en el sondeo).')
+        print('Aviso: Nadie respondió todavía (seguirá intentando en el sondeo).')
 
     drain(sock)
     if a.wb:

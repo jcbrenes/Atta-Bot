@@ -31,16 +31,16 @@ def test_network_config():
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    print("  ✓ Socket creado exitosamente")
+    print("  Socket creado exitosamente")
 
     # Configurar SO_REUSEPORT en Linux
     if platform.system() == 'Linux':
         print(f"\n[2/5] Configurando SO_REUSEPORT (Linux)...")
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-            print("  ✓ SO_REUSEPORT habilitado")
+            print("  SO_REUSEPORT habilitado")
         except AttributeError:
-            print("  ⚠ SO_REUSEPORT no disponible en esta versión de Python")
+            print("  Aviso: SO_REUSEPORT no disponible en esta versión de Python")
 
         # Vincular a interfaz específica
         if network_interface:
@@ -48,9 +48,9 @@ def test_network_config():
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
                                network_interface.encode())
-                print(f"  ✓ Socket vinculado a interfaz {network_interface}")
+                print(f"  Socket vinculado a interfaz {network_interface}")
             except (AttributeError, OSError) as e:
-                print(f"  ✗ No se pudo vincular a interfaz: {e}")
+                print(f"  Error: No se pudo vincular a interfaz: {e}")
                 print("  Nota: Puede requerir permisos de root (sudo)")
                 return False
         else:
@@ -62,9 +62,9 @@ def test_network_config():
     print(f"\n[4/5] Haciendo bind en {base_ip}:{port}...")
     try:
         sock.bind((base_ip, port))
-        print(f"  ✓ Bind exitoso en {base_ip}:{port}")
+        print(f"  Bind exitoso en {base_ip}:{port}")
     except OSError as e:
-        print(f"  ✗ Error al hacer bind: {e}")
+        print(f"  Error al hacer bind: {e}")
         return False
 
     # Probar envío de broadcast
@@ -72,10 +72,10 @@ def test_network_config():
     try:
         test_message = "TEST|PING"
         sock.sendto(test_message.encode(), (broadcast_ip, port))
-        print(f"  ✓ Broadcast enviado exitosamente")
+        print(f"  Broadcast enviado exitosamente")
         print(f"  Mensaje: {test_message}")
     except OSError as e:
-        print(f"  ✗ Error al enviar broadcast: {e}")
+        print(f"  Error al enviar broadcast: {e}")
         sock.close()
         return False
 
@@ -83,7 +83,7 @@ def test_network_config():
     sock.close()
 
     print("\n" + "=" * 60)
-    print("✓ TODAS LAS PRUEBAS PASARON EXITOSAMENTE")
+    print("TODAS LAS PRUEBAS PASARON EXITOSAMENTE")
     print("=" * 60)
     return True
 

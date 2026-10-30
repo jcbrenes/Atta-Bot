@@ -43,7 +43,7 @@ def check_cameras():
             fps = int(cap.get(cv2.CAP_PROP_FPS))
 
             cameras_found.append(i)
-            print(f"✓ Índice {i}: {width}x{height} @ {fps} FPS")
+            print(f"Índice {i}: {width}x{height} @ {fps} FPS")
 
             if system == 'Linux':
                 print(f"  Dispositivo: /dev/video{i}")
@@ -51,10 +51,10 @@ def check_cameras():
             cap.release()
 
     if not cameras_found:
-        print("✗ No se encontraron cámaras")
+        print("Error: No se encontraron cámaras")
         print("\nEn Linux, verifica con: ls -l /dev/video*")
     else:
-        print(f"\n✓ Total: {len(cameras_found)} cámara(s) encontrada(s)")
+        print(f"\nTotal: {len(cameras_found)} cámara(s) encontrada(s)")
         print(f"  Recomendado para configSystem.json: \"camera_index\": {cameras_found[0]}")
 
     return cameras_found
@@ -82,11 +82,11 @@ def check_network():
                 parts = ip.split('.')
                 broadcast = f"{parts[0]}.{parts[1]}.{parts[2]}.255"
 
-                print(f"\n✓ IP: {ip}")
+                print(f"\nIP: {ip}")
                 print(f"  Broadcast sugerido: {broadcast}")
                 print(f"  Red: {parts[0]}.{parts[1]}.{parts[2]}.0/24")
 
-        print("\n✓ Configuración recomendada para configSystem.json:")
+        print("\nConfiguración recomendada para configSystem.json:")
         local_ip = [ip for ip in ips if ip.startswith('192.168.')][0] if any(ip.startswith('192.168.') for ip in ips) else list(ips)[0]
         parts = local_ip.split('.')
         broadcast = f"{parts[0]}.{parts[1]}.{parts[2]}.255"
@@ -96,7 +96,7 @@ def check_network():
         print(f'  "port": 6060')
 
     except Exception as e:
-        print(f"✗ Error al detectar interfaces: {e}")
+        print(f"Error al detectar interfaces: {e}")
 
 def check_port(port=6060):
     """Verifica si el puerto está libre"""
@@ -112,10 +112,10 @@ def check_port(port=6060):
         sock.bind(('0.0.0.0', port))
         sock.close()
 
-        print(f"✓ Puerto {port} disponible")
+        print(f"Puerto {port} disponible")
 
     except OSError as e:
-        print(f"✗ Puerto {port} en uso o error: {e}")
+        print(f"Error: Puerto {port} en uso o error: {e}")
         print("\nVerifica procesos usando el puerto:")
         print(f"  sudo netstat -tulpn | grep {port}")
         print(f"  sudo lsof -i :{port}")
@@ -139,12 +139,12 @@ def check_opencv():
         try:
             cap = cv2.VideoCapture(0, backend)
             if cap.isOpened():
-                print(f"  ✓ {name}")
+                print(f"  {name}")
                 cap.release()
             else:
-                print(f"  ✗ {name} (no funcional)")
+                print(f"  Error: {name} (no funcional)")
         except:
-            print(f"  ✗ {name} (no compilado)")
+            print(f"  Error: {name} (no compilado)")
 
 def check_permissions():
     """Verifica permisos para acceder a cámaras en Linux"""
@@ -162,14 +162,14 @@ def check_permissions():
     try:
         video_group = grp.getgrnam('video')
         if username in video_group.gr_mem:
-            print(f"✓ Usuario '{username}' está en el grupo 'video'")
+            print(f"Usuario '{username}' está en el grupo 'video'")
         else:
-            print(f"✗ Usuario '{username}' NO está en el grupo 'video'")
+            print(f"Error: Usuario '{username}' NO está en el grupo 'video'")
             print(f"\nPara agregar:")
             print(f"  sudo usermod -a -G video {username}")
             print("  Luego cierra sesión y vuelve a entrar")
     except KeyError:
-        print("⚠ Grupo 'video' no existe en el sistema")
+        print("Aviso: Grupo 'video' no existe en el sistema")
 
     # Verificar permisos de /dev/video*
     try:
@@ -180,9 +180,9 @@ def check_permissions():
             for line in result.stdout.strip().split('\n'):
                 print(f"  {line}")
         else:
-            print("✗ No se encontraron dispositivos /dev/video*")
+            print("Error: No se encontraron dispositivos /dev/video*")
     except Exception as e:
-        print(f"⚠ No se pudieron verificar permisos: {e}")
+        print(f"Aviso: No se pudieron verificar permisos: {e}")
 
 def main():
     print("""

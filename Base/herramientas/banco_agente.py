@@ -217,11 +217,11 @@ def main():
             ok = obtenido == ([esperado] if esperado else [])
         filas.append((categoria, frase, esperado or '', ' + '.join(obtenido), ok, p.segundos))
         muestra = ', '.join(obtenido) or ('(nada) ' + p.texto[:50] if p.texto else '(nada)')
-        print(f"{'✓' if ok else '✗'} {p.segundos:5.1f}s  {frase!r:62} → {muestra}"
+        print(f"{'ok ' if ok else 'MAL'} {p.segundos:5.1f}s  {frase!r:62} → {muestra}"
               + ('' if ok else f'   [esperaba {esperado or "nada"}]'))
         if a.verbose:
             for av in p.avisos:
-                print(f'          ⚠ {av}')
+                print(f'          Aviso: {av}')
 
     print()
     for categoria in dict.fromkeys(c for c, *_ in casos):
