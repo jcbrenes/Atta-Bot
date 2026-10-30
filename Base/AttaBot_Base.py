@@ -100,8 +100,9 @@ MISION_HOLGURA_MM = 100.0
 # cámara, ventana quieta de los extremos, pérdida del marcador que aborta,
 # quietud que da por terminada la maniobra, duración mínima, repeticiones,
 # pausas entre comandos, giro mínimo que tiene que informar la IMU, PPR
-# nominal, rango aceptado de la escala del gyro y espera del GET_STATUS con que
-# se leen los valores previos.
+# nominal, rango aceptado de la escala del gyro, espera del GET_STATUS con que
+# se leen los valores previos y cambio máximo de PPR que se guarda solo (el
+# 28-10 se guardó 847 en vez de ~578 por un marker_size_mm equivocado).
 CALIB_POLL_S = 0.03
 CALIB_REST_WINDOW_S = 0.8
 CALIB_MARKER_LOST_S = 3.0
@@ -115,6 +116,7 @@ CALIB_NOMINAL_PPR = 574.0
 YAW_SCALE_MIN = 0.9
 YAW_SCALE_MAX = 1.1
 CALIB_STATUS_TIMEOUT_S = 2.0
+CALIB_MAX_PPR_CHANGE = 0.15
 # Comandos que guarda el historial de la consola.
 HISTORY_LENGTH = 1000
 
@@ -142,6 +144,29 @@ def runOnThread(func):
         return thread
 
     return wrapper
+
+
+def interfaceIPv4(name):
+    """Lee la IP, la máscara y el broadcast IPv4 de una interfaz de red (Linux).
+
+    Parámetros:
+    - name (str): nombre de la interfaz, p. ej. 'enp3s0' o 'wlan0'.
+
+    Retorna:
+    - tuple: (ip, máscara, broadcast) como str, o None si la interfaz no existe o
+      no tiene IPv4.
+    """
+    import fcntl, struct
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        req = struct.pack('256s', name.encode()[:15])
+        # SIOCGIFADDR, SIOCGIFNETMASK, SIOCGIFBRDADDR
+        return tuple(socket.inet_ntoa(fcntl.ioctl(s.fileno(), op, req)[20:24])
+                     for op in (0x8915, 0x891b, 0x8919))
+    except OSError:
+        return None
+    finally:
+        s.close()
 
 
 # Colores BGR por ID de robot para el mapa de cobertura
@@ -645,6 +670,7 @@ class Base(object):
         self._consoleLogLock = threading.Lock()
         self.cameraResolution = []
         self.newCameraMatriz = None
+        self.poseMatriz = None
         self.roi = None
         self.frameQueue = None
         self.videoThread = threading.Thread()
@@ -926,7 +952,7 @@ class Base(object):
                 continue
             success, rvec, tvec = cv2.solvePnP(
                 objectPoints, imagePoints,
-                self.cameraMatriz, self.distance,
+                self.poseMatriz, None,
                 flags=cv2.SOLVEPNP_IPPE_SQUARE
             )
             if not success:
@@ -935,8 +961,7 @@ class Base(object):
             raw_y = float(tvec[1][0]) * 1000.0
             if getattr(self, 'angleFromCorners', False):
                 und = cv2.undistortPoints(imagePoints.reshape(-1, 1, 2),
-                                          self.cameraMatriz,
-                                          self.distance).reshape(4, 2)
+                                          self.poseMatriz, None).reshape(4, 2)
                 ex, ey = (und[1] - und[0] + und[2] - und[3]) / 2.0
                 angle_deg = round(float(np.degrees(np.arctan2(ey, ex))) % 360, 1)
             else:
@@ -998,11 +1023,11 @@ class Base(object):
                 imagePoints = corners[i][0].astype(np.float32)
                 success, rvec, tvec = cv2.solvePnP(
                     objectPoints, imagePoints,
-                    self.cameraMatriz, self.distance,
+                    self.poseMatriz, None,
                     flags=cv2.SOLVEPNP_IPPE_SQUARE
                 )
                 if success:
-                    cv2.drawFrameAxes(frame, self.cameraMatriz, self.distance,
+                    cv2.drawFrameAxes(frame, self.poseMatriz, None,
                                       rvec, tvec, self.markerSizeMm / 1000.0 * 0.5)
 
                     cx = int(np.mean(corners[i][0][:, 0]))
@@ -1283,6 +1308,38 @@ class Base(object):
                     raise Exception(f"Error al crear la ruta: {e}")
 
 
+    def _checkNetworkInterface(self):
+        """Toma la IP y el broadcast de la interfaz configurada y avisa de doble ruta.
+
+        base_ip y broadcast_ip del JSON quedan de respaldo: si la interfaz tiene IPv4,
+        mandan los de ella, así da igual si la red llega por cable (DHCP) o por WiFi
+        con la .10 fija. Si otra interfaz está en la misma subred, el broadcast puede
+        salir por ella con otra IP de remitente: los robots le contestan a esa y la
+        Base, atada a esta interfaz, no los oye (28-10, cable y WiFi a la vez).
+        """
+        addr = interfaceIPv4(self.networkInterface)
+        if addr is None:
+            print(f'⚠ La interfaz {self.networkInterface} no tiene IPv4 '
+                  f'(¿cable desconectado?): se usa base_ip={self.baseIP} del JSON')
+            return
+        ip, mask, broadcast = addr
+        if ip != self.baseIP:
+            print(f'  base_ip del JSON ({self.baseIP}) no es la de '
+                  f'{self.networkInterface}: se usa {ip}')
+        self.baseIP, self.broadcastIP = ip, broadcast
+
+        def subnet(a):
+            return [int(x) & int(m) for x, m in zip(a.split('.'), mask.split('.'))]
+        for _, other in socket.if_nameindex():
+            if other == self.networkInterface:
+                continue
+            otherAddr = interfaceIPv4(other)
+            if otherAddr and subnet(otherAddr[0]) == subnet(ip):
+                print(f'⚠ {other} ({otherAddr[0]}) está en la misma red que '
+                      f'{self.networkInterface}: los robots pueden contestarle a esa IP '
+                      f'y la Base no los oye. Desconectarla: nmcli dev disconnect {other}')
+
+
     def configUdp(self, configuration):
         """Abre el socket UDP del protocolo.
 
@@ -1324,6 +1381,8 @@ class Base(object):
         self.baseIP = configuration['base_ip']
         self.broadcastIP = configuration['broadcast_ip']
         self.networkInterface = configuration.get('network_interface', None)
+        if self.networkInterface and platform.system() == 'Linux':
+            self._checkNetworkInterface()
 
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -1364,6 +1423,12 @@ class Base(object):
         - La matriz de la cámara se calibró a CALIBRATION_RESOLUTION; si se captura a
           otra, se escala. La corrección de distorsión se pre-calcula como mapas,
           porque remap es varias veces más rápido que undistort.
+        - El cuadro que llega al detector ya está corregido y recortado al roi, así
+          que las poses se resuelven con poseMatriz (newCameraMatriz con el centro
+          corrido por el recorte) y sin coeficientes de distorsión. Antes se usaba la
+          matriz original con la distorsión otra vez: la escala variaba por zona de
+          la arena (un MOVE|500 medía 465-480 mm en el lado izquierdo y ~500 en el
+          derecho) y la calibración de PPR dependía de dónde se pusiera el robot.
         - angle_from_corners (por defecto sí): el ángulo sale de las aristas del
           marcador en vez del rvec de solvePnP. Con cámara cenital, IPPE_SQUARE tiene
           dos soluciones casi empatadas y el desempate parpadea, lo que daba unos 4
@@ -1414,6 +1479,9 @@ class Base(object):
         self.map1, self.map2 = cv2.initUndistortRectifyMap(
             self.cameraMatriz, self.distance, None, self.newCameraMatriz, (w, h), cv2.CV_16SC2
         )
+        self.poseMatriz = self.newCameraMatriz.copy()
+        self.poseMatriz[0, 2] -= self.roi[0]
+        self.poseMatriz[1, 2] -= self.roi[1]
 
         numerator, denominator = map(int, configuration['mmPixel'].split('/'))
         self.mmPixel = numerator / denominator
@@ -2870,7 +2938,9 @@ class Base(object):
         Fase 2, pulsos por revolución: con el PPR nominal, avanza 500 mm
         CALIB_REPETITIONS veces (dando media vuelta entre avances para no salirse del
         área); el PPR es el nominal por lo pedido sobre lo medido, y se guarda con
-        SETPPR|x|SAVE si cae en el mismo rango que acepta el firmware. El avance
+        SETPPR|x|SAVE si cae en el mismo rango que acepta el firmware y no se aleja
+        más de CALIB_MAX_PPR_CHANGE del que el robot ya tenía (si se aleja, imprime
+        el comando para guardarlo a mano). El avance
         mínimo solo detecta que el robot no se movió o se perdió el marcador: no acota
         el PPR, porque un robot con PPR real alto avanza poco a propósito en esta fase.
 
@@ -2965,6 +3035,13 @@ class Base(object):
             if not minPPR <= newPPR <= maxPPR:
                 print(f'[Calib] PPR={newPPR:.1f} fuera de rango '
                       f'[{minPPR:.0f},{maxPPR:.0f}] — abortando')
+                return
+            if abs(newPPR / prevPPR - 1.0) > CALIB_MAX_PPR_CHANGE:
+                print(f'[Calib] PPR={newPPR:.1f} se aleja más de '
+                      f'{CALIB_MAX_PPR_CHANGE:.0%} del que tenía ({prevPPR:.1f}) — no se '
+                      f'guarda. Revisar marker_size_mm contra el marcador montado. Si el '
+                      f'valor es correcto (robot nuevo o motores cambiados): '
+                      f'{robotID}.SETPPR|{newPPR:.1f}|SAVE')
                 return
             self.sendInstruction(robotIP, [f'SETPPR|{newPPR:.1f}|SAVE'], False)
             pprSaved = True
