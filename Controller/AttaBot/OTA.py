@@ -42,6 +42,12 @@ SOURCES = sorted(glob.glob(os.path.join(HERE, '*.ino'))
 # Puerto por defecto de ArduinoOTA y la clave de ArduinoOTA.setPassword().
 PORT = 3232
 PASS = "attabot1234"
+# Puerto de la laptop al que el robot se conecta de vuelta para bajar el .bin.
+# espota elige uno al azar entre 10000 y 60000 si no se le da, y el firewall
+# de la laptop (input policy drop) descarta esa conexión: el robot acepta la
+# invitación y espota termina en "No response from device" (30-10-2026). Con
+# un puerto fijo por robot (3233..3240) basta abrir ese rango en el firewall.
+HOST_PORT_BASE = 3233
 
 # arduino-cli para compilar sin abrir el IDE. El primero es el que el propio IDE
 # trae adentro, asi que en esta maquina no hay nada que instalar; el segundo es
@@ -80,7 +86,7 @@ def find_espota():
         '~/.arduino15/packages/esp32/hardware/esp32/*/tools/espota.py')
     found = sorted(glob.glob(pattern))
     if not found:
-        sys.exit(f'✗ No se encontró espota.py.\n  Buscado en: {pattern}\n'
+        sys.exit(f'Error: No se encontró espota.py.\n  Buscado en: {pattern}\n'
                  '  ¿Está instalado el core ESP32 en el IDE de Arduino?')
     return found[-1]
 
@@ -89,7 +95,7 @@ def find_bin():
     """El .bin más nuevo entre los layouts de build conocidos."""
     hay = [b for b in BIN_CANDIDATOS if os.path.isfile(b)]
     if not hay:
-        sys.exit('✗ No existe el binario. Buscado en:\n  '
+        sys.exit('Error: No existe el binario. Buscado en:\n  '
                  + '\n  '.join(BIN_CANDIDATOS)
                  + '\n  Compilá primero: python3 OTA.py --build')
     return max(hay, key=os.path.getmtime)
@@ -102,7 +108,7 @@ def check_binary_fresh(BIN):
              if os.path.isfile(s) and os.path.getmtime(s) > bin_time]
     if stale:
         edad_h = (time.time() - bin_time) / 3600.0
-        print(f'✗ El binario es más VIEJO que el código fuente.')
+        print(f'Error: El binario es más VIEJO que el código fuente.')
         print(f'  bin: {time.strftime("%Y-%m-%d %H:%M", time.localtime(bin_time))}'
               f'  ({edad_h:.1f}h de antigüedad)')
         for s, t in stale:
@@ -112,7 +118,7 @@ def check_binary_fresh(BIN):
               'va a arrancar bien\n  pero con el firmware viejo adentro.')
         sys.exit(1)
 
-    print(f'✓ Binario: {time.strftime("%Y-%m-%d %H:%M", time.localtime(bin_time))} '
+    print(f'Binario: {time.strftime("%Y-%m-%d %H:%M", time.localtime(bin_time))} '
           f'({os.path.getsize(BIN) / 1024:.0f} KB)')
 
 
@@ -135,30 +141,30 @@ def compilar():
     """
     cli = next((c for c in CLI_CANDIDATOS if os.path.isfile(c)), None)
     if cli is None:
-        sys.exit('✗ No encontré arduino-cli. Buscado en:\n  '
+        sys.exit('Error: No encontré arduino-cli. Buscado en:\n  '
                  + '\n  '.join(CLI_CANDIDATOS))
     print(f'Compilando con {cli}')
     r = subprocess.run([cli, 'compile', '--fqbn', FQBN,
                         '--build-path', os.path.join(HERE, 'build'), HERE])
     if r.returncode != 0:
-        sys.exit('✗ La compilación falló; no se sube nada.')
+        sys.exit('Error: La compilación falló; no se sube nada.')
     print()
 
 
-def upload(ip, espota, BIN, results):
-    print(f"🚀 Subiendo firmware a {ip} ...")
+def upload(ip, espota, BIN, results, host_port):
+    print(f"Subiendo firmware a {ip} ...")
     try:
         subprocess.run(
             ["python3", espota, "-i", ip, "-p", str(PORT), "--auth", PASS,
-             "--file", BIN],
+             "-P", str(host_port), "--file", BIN],
             check=True, capture_output=True, text=True)
-        print(f"✅ {ip}: actualizado correctamente")
+        print(f"{ip}: actualizado correctamente")
         results[ip] = True
     except subprocess.CalledProcessError as e:
         # Sin esto el error de espota se perdía y todos los fallos se veían igual
         detalle = (e.stderr or e.stdout or '').strip().splitlines()
         pista = detalle[-1] if detalle else 'sin detalle'
-        print(f"❌ {ip}: error en la actualización — {pista}")
+        print(f"Error en {ip}: error en la actualización — {pista}")
         results[ip] = False
 
 
@@ -177,15 +183,17 @@ def main():
     print(f'Objetivos: {", ".join(targets)}\n')
 
     results = {}
-    threads = [threading.Thread(target=upload, args=(ip, espota, BIN, results))
-               for ip in targets]
+    # Un puerto distinto por hilo: los uploads van en paralelo.
+    threads = [threading.Thread(target=upload,
+                                args=(ip, espota, BIN, results, HOST_PORT_BASE + i))
+               for i, ip in enumerate(targets)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
 
     ok = sum(1 for v in results.values() if v)
-    print(f"\n🎉 {ok}/{len(targets)} actualizados")
+    print(f"\n{ok}/{len(targets)} actualizados")
     if ok < len(targets):
         fallidos = [ip for ip, v in results.items() if not v]
         print(f'   Sin actualizar: {", ".join(fallidos)}')

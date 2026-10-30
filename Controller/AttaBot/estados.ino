@@ -40,7 +40,8 @@ void StateWait() {
 //
 // Si un sensor ve un obstaculo a mitad de camino, guarda en intContext cuanto
 // faltaba y corta: RESUME_AFTER_EVASION retoma justo ese resto en vez de
-// repetir el tramo entero.
+// repetir el tramo entero. Un tramo del RANDOM_WALK que llega a la cerca
+// virtual mirando hacia afuera se da por terminado ahi.
 //******************************************************************************
 void StateMove() {
 	movementReady = MoveDistanceByWheel(instructionValue, instructionValue);
@@ -50,6 +51,14 @@ void StateMove() {
 		              robotID.c_str());
 		intContext.Clear();
 		isEvading = false;
+		state = STOP;
+
+	} else if (instructionValue > 0 && !isEvading && !instructionList.empty() &&
+	           instructionList.front()[0] == RANDOM_WALK && NearFence(true)) {
+		MessageDebugf("DEBUG: -1, ID: %s, MOVE cortado en la cerca virtual",
+		              robotID.c_str());
+		movementReady = true;
+		intContext.Clear();
 		state = STOP;
 
 	} else if (obstacles.HasAnyObstacle() && !isEvading) {
@@ -214,7 +223,11 @@ void StateTurn() {
 //
 // Una RANDOM_WALK con duracion fija el fin en rwDeadlineMs; mientras no llegue
 // se re-encola como rwContinuation y agrega delante un tramo que sortea
-// SelectMovementRW. Al vencerse vuelve a leer la cola.
+// SelectMovementRW. Al vencerse vuelve a leer la cola. Si el robot quedo fuera
+// de la zona de una busqueda, o a menos de fenceMarginMm del borde de la cerca
+// virtual, el tramo es un giro hacia el centro de la zona o de la cerca y un
+// avance de hasta searchReturnMoveMm: sin esto el robot se iba de lo que ve la
+// camara y perdia la pose (lab 30-10).
 //******************************************************************************
 void StateRandomWalk() {
 	currentMillis = millis();
@@ -226,7 +239,15 @@ void StateRandomWalk() {
 		fsmInstruction[0] = RANDOM_WALK;
 		fsmInstruction[1] = rwContinuation;
 		instructionList.push_front(fsmInstruction);
-		SelectMovementRW();
+		if (search.active && search.hasZone &&
+		    !search.InZone(robotPose.x, robotPose.y)) {
+			QueueReturnToZone(search.zoneX0, search.zoneY0, search.zoneX1,
+			                  search.zoneY1, "la zona de busqueda");
+		} else if (NearFence(false)) {
+			QueueReturnToZone(fenceX0, fenceY0, fenceX1, fenceY1, "la cerca virtual");
+		} else {
+			SelectMovementRW();
+		}
 	} else {
 		MessageDebugf("DEBUG: -1, ID: %s, Random Walk terminado",
 		              robotID.c_str());
@@ -445,13 +466,40 @@ void StateRequestPosition() {
 }
 
 //******************************************************************************
+// Dice si lo que vio un sensor puede ser el objeto buscado y no la pared.
+//
+// Proyecta el punto visto a searchCandidateReachMm del robot, en la direccion
+// del sensor. Con zona de busqueda tiene que caer dentro de ella; sin zona, a
+// mas de searchWallMarginMm del borde de la arena. Sin este filtro cada pared
+// seria un candidato.
+//
+// @param bearingDeg Direccion del sensor respecto del frente del robot;
+//                   positivo es antihorario.
+//
+// @return true si el punto puede ser el objeto.
+//******************************************************************************
+bool SearchCandidateInZone(float bearingDeg) {
+	float a = DegToRad(robotPose.angle + bearingDeg);
+	float px = robotPose.x + searchCandidateReachMm * cos(a);
+	float py = robotPose.y + searchCandidateReachMm * sin(a);
+	if (search.hasZone) {
+		return search.InZone(px, py);
+	}
+	return px > searchWallMarginMm && py > searchWallMarginMm &&
+	       px < arenaWidthMm - searchWallMarginMm &&
+	       py < arenaHeightMm - searchWallMarginMm;
+}
+
+//******************************************************************************
 // Evade el obstaculo que bloquea al robot.
 //
 // Si solo disparo el sensor central, el patron se normaliza a
-// obstaclePatternCenter. Con una busqueda activa, un obstaculo central es un
-// CANDIDATO: en vez de evadir, se acerca despacio a leerle el color
-// (SEARCH_APPROACH). Datos de obstaculo mas viejos que evasionDataMaxAgeMs se
-// descartan y se vuelve a mirar.
+// obstaclePatternCenter. Con una busqueda activa, un obstaculo lejos de las
+// paredes es un CANDIDATO: en vez de evadir, se acerca despacio a leerle el
+// color (SEARCH_APPROACH). Si lo vio un lateral, antes gira hacia ese lado,
+// porque el central alcanza pocos cm y los laterales ven el objeto primero.
+// Datos de obstaculo mas viejos que evasionDataMaxAgeMs se descartan y se
+// vuelve a mirar.
 //
 // La maniobra sale de la tabla evade* segun el patron (retroceso si el
 // obstaculo esta al frente, giro y avance). Tras varias evasiones seguidas en el
@@ -476,19 +524,48 @@ void StateActiveEvasion() {
 		obstacles.obstacleSensors = obstaclePatternCenter;
 	}
 
-	if (search.active && obstacles.centralObstacle) {
-		instructionList.clear();
-		obstacleDetected = false;
-		isEvading = false;
-		resumeScheduled = false;
-		intContext.Clear();
-		obstacles.Clear();
-		search.approachStart = millis();
-		ConfigureHBridge(searchCreepPwm, searchCreepPwm);
-		MessageDebugf("DEBUG: -1, ID: %s, SEARCH: candidato central — aproximando",
-		              robotID.c_str());
-		state = SEARCH_APPROACH;
-		return;
+	if (search.active && frontSensorInitialized) {
+		// Hacia donde mira el sensor que disparo, con el signo de TURN
+		// (positivo antihorario): el contrario del rodeo de la tabla evade*.
+		int aimDeg = 0;
+		if (!obstacles.centralObstacle) {
+			if (obstacles.obstacleSensors == obstaclePatternLeft) {
+				aimDeg = -searchAimTurnDeg;
+			} else if (obstacles.obstacleSensors == obstaclePatternRight) {
+				aimDeg = searchAimTurnDeg;
+			}
+		}
+		if (SearchCandidateInZone(aimDeg)) {
+			instructionList.clear();
+			obstacleDetected = false;
+			resumeScheduled = false;
+			intContext.Clear();
+			obstacles.Clear();
+			// StateSearchApproach arranca el reloj y el PI al entrar.
+			search.approachStart = 0;
+			if (aimDeg == 0) {
+				isEvading = false;
+				MessageDebugf("DEBUG: -1, ID: %s, SEARCH: candidato al frente — "
+				              "aproximando", robotID.c_str());
+				state = SEARCH_APPROACH;
+			} else {
+				// isEvading evita que el mismo lateral corte el giro.
+				isEvading = true;
+				evasionStartTime = millis();
+				fsmInstruction[0] = TURN;
+				fsmInstruction[1] = DegToArc(aimDeg);
+				instructionList.push_back(fsmInstruction);
+				fsmInstruction[0] = SEARCH_APPROACH;
+				fsmInstruction[1] = 0;
+				instructionList.push_back(fsmInstruction);
+				MessageDebugf("DEBUG: -1, ID: %s, SEARCH: candidato lateral — "
+				              "girando %d° y aproximando", robotID.c_str(), aimDeg);
+				state = READ_INSTRUCTION;
+			}
+			return;
+		}
+		MessageDebugf("DEBUG: -1, ID: %s, SEARCH: candidato fuera de la zona — "
+		              "evadiendo", robotID.c_str());
 	}
 
 	unsigned long timeSinceDetection = millis() - evasionStartTime;
@@ -496,6 +573,9 @@ void StateActiveEvasion() {
 		MessageDebugf("DEBUG: -1, ID: %s, Datos de obstáculo obsoletos (%lums). "
 		              "Re-escaneando.",
 		              robotID.c_str(), timeSinceDetection);
+		// Sin esto, con el obstaculo todavia enfrente, la proxima pasada volvia
+		// a ver el mismo dato viejo y el robot quedaba en este bucle (lab 30-10).
+		evasionStartTime = millis();
 		state = STOP;
 		return;
 	}
@@ -693,7 +773,7 @@ void StateResumeAfterEvasion() {
 //******************************************************************************
 // Se acerca despacio al candidato de la busqueda y le lee el color.
 //
-// Avanza con searchCreepPwm (ya puesto al entrar al estado) hasta que la
+// Avanza a searchApproachSpeed (CreepForward) hasta que la
 // proximidad llega a searchProxNear, unos pocos cm, que es donde la lectura de
 // color es confiable. Ahi se detiene, espera una lectura valida y clasifica con
 // MatchColor. Si es el color buscado avisa OBJECT_FOUND a la Base, con el objeto
@@ -707,15 +787,23 @@ void StateSearchApproach() {
 		return;
 	}
 
+	if (search.approachStart == 0) {
+		search.approachStart = millis();
+		ResetPID();
+	}
+
 	if (millis() - search.approachStart > searchApproachTimeoutMs) {
 		ConfigureHBridge(0, 0);
-		MessageDebugf("DEBUG: -1, ID: %s, SEARCH: aproximación agotada — evadiendo",
-		              robotID.c_str());
+		MessageDebugf("DEBUG: -1, ID: %s, SEARCH: aproximación agotada (prox=%u, "
+		              "color listo=%d) — evadiendo",
+		              robotID.c_str(), frontSensor.readProximity(),
+		              (int)frontSensor.colorDataReady());
 		SearchEvadeAndResume();
 		return;
 	}
 
 	if (frontSensor.readProximity() < searchProxNear) {
+		CreepForward(searchApproachSpeed);
 		return;
 	}
 
@@ -742,6 +830,9 @@ void StateSearchApproach() {
 		search.Reset();
 		frontSensor.enableColor(false);
 		instructionList.clear();
+		// Queda quieto junto al objeto: con el ultimo movimiento cortado, STOP
+		// lo tomaba por un obstaculo y empezaba a evadirlo.
+		movementReady = true;
 		ledCtrl.SetSolid(0, 255, 0, maxBrightness);
 		state = STOP;
 	} else {
@@ -840,6 +931,71 @@ void loop() {
 // ============================================================================
 // FUNCIONES AUXILIARES
 // ============================================================================
+
+//******************************************************************************
+// Pone al frente de la cola un giro hacia el centro del rectangulo
+// (x0,y0)-(x1,y1) y un avance hacia el, de searchReturnMoveMm como mucho.
+//
+// @param zoneName Nombre de la zona para el mensaje de depuracion.
+//******************************************************************************
+void QueueReturnToZone(float x0, float y0, float x1, float y1, const char *zoneName) {
+	float px, py, angleDeg;
+	FencePose(px, py, angleDeg);
+	float cx = (x0 + x1) / 2;
+	float cy = (y0 + y1) / 2;
+	float dx = cx - px;
+	float dy = cy - py;
+	float turnDeg = NormalizeAngle(atan2(dy, dx) * RAD_TO_DEG - angleDeg);
+	fsmInstruction[0] = MOVE;
+	fsmInstruction[1] = fminf(sqrtf(dx * dx + dy * dy), searchReturnMoveMm);
+	instructionList.push_front(fsmInstruction);
+	fsmInstruction[0] = TURN;
+	fsmInstruction[1] = DegToArc(turnDeg);
+	instructionList.push_front(fsmInstruction);
+	MessageDebugf("DEBUG: -1, ID: %s, RW: en el borde de %s en (%.0f,%.0f) — "
+	              "volviendo (giro %.0f°)",
+	              robotID.c_str(), zoneName, px, py, turnDeg);
+}
+
+//******************************************************************************
+// Pose con la que se mira la cerca: la del EKF si esta sano, que sigue la
+// odometria entre cuadros y cuando la camara pierde el marcador; si no, la
+// ultima de la camara.
+//******************************************************************************
+void FencePose(float &x, float &y, float &angleDeg) {
+	if (ekf.initialized && ekf.IsHealthy()) {
+		x = ekf.x;
+		y = ekf.y;
+		angleDeg = ekf.AngleDeg();
+	} else {
+		x = robotPose.x;
+		y = robotPose.y;
+		angleDeg = robotPose.angle;
+	}
+}
+
+//******************************************************************************
+// Dice si el robot esta a menos de fenceMarginMm de un borde de la cerca
+// virtual, o fuera de ella.
+//
+// @param outwardOnly Si es true, solo cuentan los bordes hacia los que mira: un
+//                    robot en el borde que ya vuelve hacia adentro no se frena.
+//
+// @return false si no hay cerca.
+//******************************************************************************
+bool NearFence(bool outwardOnly) {
+	if (!fenceActive) {
+		return false;
+	}
+	float px, py, angleDeg;
+	FencePose(px, py, angleDeg);
+	float hx = outwardOnly ? cos(DegToRad(angleDeg)) : 0.0f;
+	float hy = outwardOnly ? sin(DegToRad(angleDeg)) : 0.0f;
+	return (px < fenceX0 + fenceMarginMm && (!outwardOnly || hx < 0)) ||
+	       (px > fenceX1 - fenceMarginMm && (!outwardOnly || hx > 0)) ||
+	       (py < fenceY0 + fenceMarginMm && (!outwardOnly || hy < 0)) ||
+	       (py > fenceY1 - fenceMarginMm && (!outwardOnly || hy > 0));
+}
 
 //******************************************************************************
 // Sortea el proximo tramo del random walk y lo pone al frente de la cola.

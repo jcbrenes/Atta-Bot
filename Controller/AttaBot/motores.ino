@@ -140,7 +140,11 @@ void SearchEvadeAndResume() {
 	instructionList.push_back(fsmInstruction);
 	obstacles.Clear();
 	obstacleDetected = false;
-	isEvading = false;
+	// En evasion, para que el retroceso no lo corte el mismo objeto que tiene
+	// enfrente: sin esto el robot quedaba pegado al candidato, reintentando la
+	// aproximacion cada 6 s (lab 30-10).
+	isEvading = true;
+	evasionStartTime = millis();
 	state = READ_INSTRUCTION;
 }
 
@@ -180,21 +184,21 @@ void ConfigureHBridge(int leftWheelPWM, int rightWheelPWM) {
 //******************************************************************************
 // Calcula la velocidad objetivo de una rueda para lo que le falta del tramo.
 //
-// Va a maxSpeed casi todo el camino y baja en rampa hasta minSpeed en los
-// ultimos speedReductionThreshold mm, para no pasarse de largo.
+// Perfil trapezoidal: sube desde la referencia anterior a razon de speedAccel
+// y, cerca del final, baja como la velocidad desde la que se frena con
+// speedDecel en lo que falta (sqrt(2·a·d)). Queda entre minSpeed y maxSpeed.
 //
 // @param distance Distancia total que tiene que recorrer la rueda, en mm.
 // @param wheelDistance Distancia que ya recorrio, en mm.
+// @param previousSpeed Velocidad objetivo del paso anterior, en mm/s.
 //
 // @return Velocidad objetivo en mm/s; el signo indica el sentido.
 //******************************************************************************
-float DesiredSpeed(float distance, float wheelDistance) {
+float DesiredSpeed(float distance, float wheelDistance, float previousSpeed) {
 	float remainingDistance = distance - wheelDistance;
-	float desiredSpeed = maxSpeed;
-	if (abs(remainingDistance) < speedReductionThreshold) {
-		desiredSpeed = map(abs(remainingDistance), 0, speedReductionThreshold,
-		                   minSpeed, maxSpeed);
-	}
+	float rampSpeed = abs(previousSpeed) + speedAccel * samplingTimeS;
+	float brakingSpeed = sqrt(2.0f * speedDecel * abs(remainingDistance));
+	float desiredSpeed = constrain(fminf(rampSpeed, brakingSpeed), minSpeed, maxSpeed);
 
 	return (remainingDistance < 0) ? -desiredSpeed : desiredSpeed;
 }
@@ -231,19 +235,12 @@ bool IsStationary(float currentLeftSpeed, float currentRightSpeed,
 }
 
 //******************************************************************************
-// Ejecuta un paso del control de movimiento por distancia.
+// Si ya paso samplingTime, mide la velocidad de cada rueda con los pulsos desde
+// el paso anterior.
 //
-// Cada samplingTime mide lo recorrido por cada rueda, corre el PID contra la
-// velocidad objetivo y aplica el PWM. Con debugUdp >= 2 manda a la Base el
-// detalle del paso.
-//
-// @param leftDistance Distancia que tiene que recorrer la rueda izquierda, en mm.
-// @param rightDistance Distancia que tiene que recorrer la rueda derecha, en mm.
-//
-// @return true cuando las dos ruedas llegaron o cuando el robot lleva
-//         steadyStateTime sin moverse (salida por atasco).
+// @return true si hubo paso de control (y movement tiene velocidades nuevas).
 //******************************************************************************
-bool MoveDistanceByWheel(float leftDistance, float rightDistance) {
+bool UpdateWheelSpeeds() {
 	currentMillis = millis();
 	millisDifference = currentMillis - movement.previousMillis;
 	if (millisDifference < samplingTime) {
@@ -262,14 +259,53 @@ bool MoveDistanceByWheel(float leftDistance, float rightDistance) {
 	     millimetersPerPulse) /
 	    samplingTimeS;
 	movement.pastRightPulseCount = movement.rightPulseCount;
+	return true;
+}
+
+//******************************************************************************
+// Avanza recto a velocidad constante, sin distancia objetivo: un paso del PI de
+// cada rueda por llamada. Lo usa SEARCH_APPROACH, que para por proximidad. Hay
+// que llamar a ResetPID() antes de empezar.
+//
+// @param speed Velocidad objetivo de las dos ruedas, en mm/s.
+//******************************************************************************
+void CreepForward(float speed) {
+	if (!UpdateWheelSpeeds()) {
+		return;
+	}
+	ConfigureHBridge(leftControl.Calculate(speed, movement.currentLeftSpeed),
+	                 rightControl.Calculate(speed, movement.currentRightSpeed));
+}
+
+//******************************************************************************
+// Ejecuta un paso del control de movimiento por distancia.
+//
+// Cada samplingTime mide lo recorrido por cada rueda, corre el PID contra la
+// velocidad objetivo y aplica el PWM. Con debugUdp >= 2 manda a la Base el
+// detalle del paso.
+//
+// @param leftDistance Distancia que tiene que recorrer la rueda izquierda, en mm.
+// @param rightDistance Distancia que tiene que recorrer la rueda derecha, en mm.
+//
+// @return true cuando las dos ruedas llegaron o cuando el robot lleva
+//         steadyStateTime sin moverse (salida por atasco).
+//******************************************************************************
+bool MoveDistanceByWheel(float leftDistance, float rightDistance) {
+	if (!UpdateWheelSpeeds()) {
+		return false;
+	}
 
 	float leftWheelDistance = movement.pastLeftPulseCount * millimetersPerPulse;
-	float desiredLeftSpeed = DesiredSpeed(leftDistance, leftWheelDistance);
+	float desiredLeftSpeed =
+	    DesiredSpeed(leftDistance, leftWheelDistance, movement.leftSpeedRef);
+	movement.leftSpeedRef = desiredLeftSpeed;
 	int leftWheelPWM =
 	    leftControl.Calculate(desiredLeftSpeed, movement.currentLeftSpeed);
 
 	float rightWheelDistance = movement.pastRightPulseCount * millimetersPerPulse;
-	float desiredRightSpeed = DesiredSpeed(rightDistance, rightWheelDistance);
+	float desiredRightSpeed =
+	    DesiredSpeed(rightDistance, rightWheelDistance, movement.rightSpeedRef);
+	movement.rightSpeedRef = desiredRightSpeed;
 	int rightWheelPWM =
 	    rightControl.Calculate(desiredRightSpeed, movement.currentRightSpeed);
 

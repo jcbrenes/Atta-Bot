@@ -152,7 +152,13 @@ const float baseSpeed = millimetersPerPulse / samplingTimeS;
 const int maxSpeedFactor = 5;
 const float maxSpeed = baseSpeed * maxSpeedFactor;
 const float minSpeed = 12;
-const int speedReductionThreshold = 16;
+// Rampas de la velocidad objetivo, en mm/s². Con el escalon de antes la
+// referencia saltaba a maxSpeed de golpe: el PI acumulaba integral mientras la
+// rueda vencia la zona muerta y despues se pasaba (en un TURN|360 Atta_1 y
+// Atta_3 llegaban a ~145 mm/s con 116 de referencia). Con estos valores el
+// arranque dura ~0.2 s y el frenado empieza a ~17 mm del final.
+const float speedAccel = 500;
+const float speedDecel = 400;
 
 // Control PID
 const int maxPWMValue = (1 << pwm_resolution) - 1;
@@ -225,6 +231,16 @@ const float escapeMoveMm  = 300.0f;
 // escenario (4 robots = 2400×1750, 10 robots = 3800×2800).
 float arenaWidthMm  = 2400.0f;
 float arenaHeightMm = 1750.0f;
+
+// Cerca virtual: lo que ve la camara, que la Base manda con NAV_CONFIG|FENCE al
+// registrar cada robot. En un RANDOM_WALK el MOVE que lleva al robot a menos de
+// fenceMarginMm del borde, mirando hacia afuera, se corta, y el tramo siguiente
+// lo devuelve hacia el centro. Fuera del RANDOM_WALK no corre: los destinos de
+// GT, los slots y el estacionamiento pueden caer afuera. Sin cerca los robots
+// salian de la vista de la camara y perdian la pose (lab 30-10).
+bool fenceActive = false;
+float fenceX0 = 0, fenceY0 = 0, fenceX1 = 0, fenceY1 = 0;
+const float fenceMarginMm = 120.0f;
 
 // Límites de los saltos de dispersión: la arena en curso menos un inset, para
 // que ningún salto apunte a la pared. Antes eran cuatro #define fijos al montaje
@@ -378,13 +394,12 @@ DisperseState disperse;
 EKFState ekf;
 SearchState search;
 
-// SEARCH_OBJECT: PWM de aproximación lenta, umbral de readProximity() a partir
-// del cual el objeto está al alcance, y tope de la fase de acercamiento.
-// El PWM va como fracción del máximo lógico, apenas arriba de minPwmFraction:
-// el 70 fijo de antes eran 70/255 pensados en 8 bits, que en la escala de 14
-// bits daban 0,4 % de duty y el robot no se movía.
-const double searchCreepFraction = 0.27;
-const int searchCreepPwm = maxPWMValue * searchCreepFraction;
+// SEARCH_OBJECT: velocidad de aproximación lenta, umbral de readProximity() a
+// partir del cual el objeto está al alcance, y tope de la fase de acercamiento.
+// La aproximación va con el PI de velocidad y no con un PWM fijo: el 27 % que
+// había quedaba debajo de la zona muerta medida (~48 % en julio, a 1 kHz) y la
+// zona muerta cambia por robot y con la frecuencia del PWM.
+const float searchApproachSpeed = 30.0f;
 const uint8_t searchProxNear = 180;
 const unsigned long searchApproachTimeoutMs = 6000;
 // Maniobra con la que la busqueda se aleja de un candidato descartado: giro a un
@@ -393,6 +408,18 @@ const int searchEvadeTurnDeg = 60;
 const int searchEvadeAdvanceMm = 150;
 // Al encontrar el color, el objeto queda a esta distancia frente al robot.
 const float searchObjectAheadMm = 100.0f;
+// Candidatos de los laterales: los HW-488 ven el objeto antes que el APDS, que
+// alcanza unos pocos cm, y antes solo el central disparaba la aproximacion (lab
+// 30-10: el robot esquivaba el bloque sin leerlo nunca). Con un lateral el robot
+// gira searchAimTurnDeg hacia ese lado y se acerca. El punto visto se proyecta a
+// searchCandidateReachMm del centro del robot en la direccion del sensor; si cae
+// a menos de searchWallMarginMm del borde de la arena es la pared y se evade.
+const int searchAimTurnDeg = 30;
+const float searchCandidateReachMm = 150.0f;
+const float searchWallMarginMm = 80.0f;
+// Tramo maximo con el que el robot vuelve hacia la zona de busqueda si salio, o
+// hacia el centro de la cerca virtual si llego al borde.
+const float searchReturnMoveMm = 300.0f;
 const unsigned long searchPatrolDurationMs = 600000;
 
 // Exposicion del canal de color del APDS9960: ganancia (1/4/16/64x) y tiempo de
@@ -613,11 +640,16 @@ void ResetPID();
 void ConfigureHBridge(int leftWheelPWM, int rightWheelPWM);
 
 // Movimiento
+bool UpdateWheelSpeeds();
 bool MoveDistanceByWheel(float leftDistance, float rightDistance);
-float DesiredSpeed(float distance, float wheelDistance);
+void CreepForward(float speed);
+float DesiredSpeed(float distance, float wheelDistance, float previousSpeed);
 bool IsStationary(float currentLeftSpeed, float currentRightSpeed,
                   float leftWheelDistance, float rightWheelDistance);
 void SelectMovementRW();
+void QueueReturnToZone(float x0, float y0, float x1, float y1, const char *zoneName);
+bool NearFence(bool outwardOnly);
+void FencePose(float &x, float &y, float &angleDeg);
 
 // Navegación y congregación
 float SafeRingSlotAngle(float lx, float ly, int idx, int n, float nominalR,

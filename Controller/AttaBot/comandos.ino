@@ -136,6 +136,12 @@ void HandleConfig(const std::array<String, 6> &arguments) {
 		congregation.Reset();
 		disperse.Reset();
 		nav.Reset();
+		// Una busqueda de la sesion anterior seguia viva y se comia los
+		// comandos de la nueva (lab 30-10).
+		if (search.active && frontSensorInitialized) {
+			frontSensor.enableColor(false);
+		}
+		search.Reset();
 		ekf.Reset();
 		blindNavSteps = 0;
 		state = STOP;
@@ -856,6 +862,8 @@ void HandleClearEvasion(const std::array<String, 6> &arguments) {
 //   REALIGN            error de rumbo a partir del cual se gira, en grados
 //   GOAL_DEADBAND      cuanto tiene que correrse el goal para reubicarlo, en mm
 //   ARENA|ancho|alto   limites del escenario (los manda la Base al registrar)
+//   FENCE|x0|y0|x1|y1  cerca virtual del RANDOM_WALK (la manda la Base al
+//                      registrar); FENCE|0 la apaga
 //   YAW_SCALE|x[|SAVE] escala del gyro; con SAVE queda en NVS
 //
 // Los valores fuera de rango se ignoran sin responder.
@@ -932,6 +940,24 @@ void HandleNavConfig(const std::array<String, 6> &arguments) {
 			         arenaHeightMm);
 			SendMessage(robots["Base"], buf);
 		}
+	} else if (arguments[1] == "FENCE") {
+		float x0 = arguments[2].toFloat();
+		float y0 = arguments[3].toFloat();
+		float x1 = arguments[4].toFloat();
+		float y1 = arguments[5].toFloat();
+		fenceActive = x1 - x0 > 2 * fenceMarginMm && y1 - y0 > 2 * fenceMarginMm;
+		char buf[70];
+		if (fenceActive) {
+			fenceX0 = x0;
+			fenceY0 = y0;
+			fenceX1 = x1;
+			fenceY1 = y1;
+			snprintf(buf, sizeof(buf), "NAV_CONFIG: cerca=(%.0f,%.0f)-(%.0f,%.0f)",
+			         x0, y0, x1, y1);
+		} else {
+			snprintf(buf, sizeof(buf), "NAV_CONFIG: cerca apagada");
+		}
+		SendMessage(robots["Base"], buf);
 	} else if (arguments[1] == "YAW_SCALE") {
 		float newScale = arguments[2].toFloat();
 		if (newScale >= yawScaleMin && newScale <= yawScaleMax) {
@@ -1143,16 +1169,18 @@ void HandleResetEvasion(const std::array<String, 6> &arguments) {
 	resumeScheduled = false;
 	obstacles.Clear();
 	MessageDebugf(
-	    "DEBUG: -1, ID: %s, ✅ Sistema de evasión reseteado manualmente",
+	    "DEBUG: -1, ID: %s, Sistema de evasión reseteado manualmente",
 	    robotID.c_str());
 }
 
 //******************************************************************************
 // SEARCH_OBJECT|color: busca un objeto rojo, verde o azul.
 //
+// SEARCH_OBJECT|color|x0|y0|x1|y1 limita la busqueda a ese rectangulo, en mm.
+//
 // Patrulla en RANDOM_WALK durante searchPatrolDurationMs; cada obstaculo que ve
-// de frente es un candidato al que se acerca a leerle el color
-// (StateSearchApproach). ABORT_NAV la cancela.
+// es un candidato al que se acerca a leerle el color (StateSearchApproach).
+// ABORT_NAV la cancela.
 //
 // @param arguments Comando partido.
 //******************************************************************************
@@ -1164,6 +1192,20 @@ void HandleSearchObject(const std::array<String, 6> &arguments) {
 	strncpy(search.targetColor, arguments[1].c_str(),
 	        sizeof(search.targetColor) - 1);
 	search.targetColor[sizeof(search.targetColor) - 1] = '\0';
+	search.hasZone = false;
+	if (arguments[5] != "") {
+		float x0 = arguments[2].toFloat(), y0 = arguments[3].toFloat();
+		float x1 = arguments[4].toFloat(), y1 = arguments[5].toFloat();
+		if (x1 <= x0 || y1 <= y0) {
+			SendMessage(robots["Base"], "SEARCH: RECHAZADO, zona vacia (x1<=x0 o y1<=y0)");
+			return;
+		}
+		search.zoneX0 = x0;
+		search.zoneY0 = y0;
+		search.zoneX1 = x1;
+		search.zoneY1 = y1;
+		search.hasZone = true;
+	}
 	search.active = true;
 	frontSensor.enableColor(true);
 	instructionList.clear();
@@ -1171,8 +1213,13 @@ void HandleSearchObject(const std::array<String, 6> &arguments) {
 	fsmInstruction[1] = searchPatrolDurationMs;
 	instructionList.push_back(fsmInstruction);
 	state = READ_INSTRUCTION;
-	MessageDebugf("DEBUG: -1, ID: %s, SEARCH: buscando objeto %s",
-	              robotID.c_str(), search.targetColor);
+	MessageDebugf("DEBUG: -1, ID: %s, SEARCH: buscando objeto %s en "
+	              "(%.0f,%.0f)-(%.0f,%.0f)",
+	              robotID.c_str(), search.targetColor,
+	              search.hasZone ? search.zoneX0 : 0.0f,
+	              search.hasZone ? search.zoneY0 : 0.0f,
+	              search.hasZone ? search.zoneX1 : arenaWidthMm,
+	              search.hasZone ? search.zoneY1 : arenaHeightMm);
 }
 
 //******************************************************************************

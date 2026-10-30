@@ -87,8 +87,10 @@ struct KalmanFilter {
 //
 // El derivativo solo actua cuando la salida esta por debajo del ciclo util
 // minimo (minWorkCycleLimit), que es donde ayuda a arrancar. La integral se
-// recorta al ciclo util maximo y, si la salida ya esta saturada y el error
-// empujaria mas alla, la integracion de ese paso se deshace (anti-windup).
+// recorta para que ki·sumError no pase del ciclo util maximo (antes se recortaba
+// sumError, en mm, contra el PWM maximo, y el tope no actuaba nunca) y, si la
+// salida ya esta saturada y el error empujaria mas alla, la integracion de ese
+// paso se deshace (anti-windup).
 //******************************************************************************
 struct PidController {
 	KalmanFilter kf;
@@ -125,7 +127,8 @@ struct PidController {
 	int Calculate(const float reference, const float currentValue) {
 		error = reference - currentValue;
 		sumError += error * samplingTime;
-		sumError = constrain(sumError, -maxWorkCycleLimit, maxWorkCycleLimit);
+		float integralLimit = (pidConst.ki > 0) ? maxWorkCycleLimit / pidConst.ki : 0;
+		sumError = constrain(sumError, -integralLimit, integralLimit);
 		float pidPwm = (pidConst.kp * error) + (pidConst.ki * sumError);
 		differentialError = (abs(pidPwm) < minWorkCycleLimit) ? (error - previousError) / samplingTime : 0;
 		pidPwm += pidConst.kd * differentialError;
@@ -213,14 +216,24 @@ enum RobotState {
 //******************************************************************************
 // Estado de la busqueda de un objeto por color (SEARCH_OBJECT|color).
 //
-// El robot patrulla con RANDOM_WALK; al ver un obstaculo con el sensor central
-// se acerca despacio, lee el color y, si coincide, avisa OBJECT_FOUND y se
-// detiene; si no, evade y sigue patrullando.
+// El robot patrulla con RANDOM_WALK; al ver un obstaculo se acerca despacio,
+// lee el color y, si coincide, avisa OBJECT_FOUND y se detiene; si no, evade y
+// sigue patrullando. Con zona (x0,y0)-(x1,y1) solo son candidatos los
+// obstaculos dentro de ella, y si el robot sale vuelve hacia su centro.
 //******************************************************************************
 struct SearchState {
 	bool active = false;
 	char targetColor[12] = "";
 	unsigned long approachStart = 0;
+	bool hasZone = false;
+	float zoneX0 = 0, zoneY0 = 0, zoneX1 = 0, zoneY1 = 0;
+
+	//**************************************************************************
+	// @return true si el punto (x, y) cae dentro de la zona de busqueda.
+	//**************************************************************************
+	bool InZone(float x, float y) const {
+		return x >= zoneX0 && x <= zoneX1 && y >= zoneY0 && y <= zoneY1;
+	}
 
 	//**************************************************************************
 	// Termina la busqueda.
@@ -229,6 +242,7 @@ struct SearchState {
 		active = false;
 		targetColor[0] = '\0';
 		approachStart = 0;
+		hasZone = false;
 	}
 };
 
@@ -596,6 +610,8 @@ struct MovementMetrics {
 	int pastRightPulseCount = 0;
 	float currentLeftSpeed = 0.0;
 	float currentRightSpeed = 0.0;
+	float leftSpeedRef = 0.0;
+	float rightSpeedRef = 0.0;
 	unsigned long previousMillis = 0;
 	unsigned long steadyStatePreviousMillis = 0;
 
@@ -610,6 +626,8 @@ struct MovementMetrics {
 		pastRightPulseCount = 0;
 		currentLeftSpeed = 0.0;
 		currentRightSpeed = 0.0;
+		leftSpeedRef = 0.0;
+		rightSpeedRef = 0.0;
 	}
 };
 

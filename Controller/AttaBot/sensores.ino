@@ -163,12 +163,12 @@ void WiFiStatus() {
 
 		if (millis() - lastWifiAttempt > wifiConnectTimeoutMs) {
 			retryCount++;
-			DebugSerialPrintf("⚠ Timeout WiFi (intento #%d). Estado: %d\n",
+			DebugSerialPrintf("Aviso: Timeout WiFi (intento #%d). Estado: %d\n",
 			                  retryCount, WiFi.status());
 
 			if (retryCount >= wifiMaxRetriesBeforeReset) {
 				DebugSerialPrintln(
-				    "🔴 Múltiples fallos. Reiniciando WiFi completamente...");
+				    "Múltiples fallos. Reiniciando WiFi completamente...");
 				WiFi.mode(WIFI_OFF);
 				delay(wifiRadioOffDelayMs);
 				WiFi.mode(WIFI_STA);
@@ -187,7 +187,7 @@ void WiFiStatus() {
 	} else {
 		static bool firstConnect = true;
 		if (firstConnect) {
-			DebugSerialPrintln("=== ✓ WiFi CONECTADO ===");
+			DebugSerialPrintln("=== WiFi CONECTADO ===");
 			DebugSerialPrintf("IP: %s\n", WiFi.localIP().toString().c_str());
 			DebugSerialPrintf("Gateway: %s\n", WiFi.gatewayIP().toString().c_str());
 			DebugSerialPrintf("Subnet: %s\n", WiFi.subnetMask().toString().c_str());
