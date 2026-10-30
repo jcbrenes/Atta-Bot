@@ -640,6 +640,7 @@ class Base(object):
         verbo, no en cada comando.
         """
         self.robots = {}
+        self.markerToRobot = {}
         self.robotsConfig = {}
         self.numRobots = int
         self.debug = False
@@ -915,9 +916,11 @@ class Base(object):
         Cada pose pasa por _medianGate. Con el lado aparente se actualiza la escala
         real de la imagen (ver cameraFovMm), con un promedio exponencial.
 
-        Después ancla el origen al marcador de referencia y expresa las demás poses
-        relativas a él, sumando el angleOffset propio de cada robot (marcador pegado
-        algo girado). Coordenadas del plano de la cámara: x a la derecha, y hacia
+        Cada marcador se publica con el ID de su robot: el mismo número, salvo los
+        robots con marker_id en la configuración (ver markerToRobot). Después ancla
+        el origen al marcador de referencia y expresa las demás poses relativas a
+        él, sumando el angleOffset propio de cada robot (marcador pegado algo
+        girado). Coordenadas del plano de la cámara: x a la derecha, y hacia
         abajo, ángulo 0 a la derecha y creciendo en sentido horario.
 
         Parámetros:
@@ -968,8 +971,8 @@ class Base(object):
                 rotMatrix, _ = cv2.Rodrigues(rvec)
                 angle_rad = np.arctan2(rotMatrix[1][0], rotMatrix[0][0])
                 angle_deg = round(float(np.degrees(angle_rad) % 360), 1)
-            rawPositions[str(marker_id)] = self._medianGate(
-                str(marker_id), raw_x, raw_y, angle_deg)
+            key = self.markerToRobot.get(str(marker_id), str(marker_id))
+            rawPositions[key] = self._medianGate(key, raw_x, raw_y, angle_deg)
             self._markerSidePx = (side if self._markerSidePx is None
                                   else MARKER_SIDE_MEMORY * self._markerSidePx + MARKER_SIDE_GAIN * side)
 
@@ -1032,8 +1035,9 @@ class Base(object):
 
                     cx = int(np.mean(corners[i][0][:, 0]))
                     cy = int(np.mean(corners[i][0][:, 1]))
-                    if str(marker_id) in self.currentArucoDetections:
-                        x_mm, y_mm, ang = self.currentArucoDetections[str(marker_id)]
+                    key = self.markerToRobot.get(str(marker_id), str(marker_id))
+                    if key in self.currentArucoDetections:
+                        x_mm, y_mm, ang = self.currentArucoDetections[key]
                         label = f'ID:{marker_id} ({x_mm},{y_mm}) {ang}deg'
                         cv2.putText(frame, label, (cx - 60, cy - 15),
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 100), 1, cv2.LINE_AA)
@@ -1282,6 +1286,12 @@ class Base(object):
         self.generalConfig(configuration['general'])
 
         self.robotsConfig = configuration['robots']
+        # marker_id: el robot lleva un marcador con otro número que su ID (p. ej. el
+        # de su ID deja una pieza suelta al calar la tapa de acrílico). Las poses se
+        # publican con el ID del robot, así que el resto del sistema no se entera.
+        self.markerToRobot = {str(cfg['marker_id']): rid
+                              for rid, cfg in self.robotsConfig.items()
+                              if 'marker_id' in cfg}
 
 
     def generalConfig(self, configuration):

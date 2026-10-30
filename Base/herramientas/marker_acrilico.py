@@ -40,6 +40,14 @@ Modo --sheet (lámina única de acrílico blanco, piezas negras con spray mate):
             spray en la capa calada)
   El tamaño total de lámina requerido se imprime al final — si tu lámina es
   más chica, generá subconjuntos: `python3 marker_acrilico.py 0 1 2 --sheet`.
+
+Modo --tapa (la tapa del robot ES el marcador):
+  python3 marker_acrilico.py 0 1 2 3 4 5 6 7 8 9 10 --tapa
+  Genera markers_svg/sheet_tapas_negro_76mm.svg: un cuadrado negro de 76mm por
+  id con las celdas blancas caladas y los 4 agujeros M3 de la tapa, que caen en
+  el anillo exterior negro. La base es la tapa del DXF del chasis en acrílico
+  blanco de 1.5mm; el blanco que sobra alrededor (12mm a los lados) es la quiet
+  zone. Al desplegar: marker_size_mm = 76 para TODOS, el 0 incluido.
 """
 import os
 import sys
@@ -51,6 +59,13 @@ import numpy as np
 OUTDIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "markers_svg")
 MODULES = 6  # DICT_4X4: 4x4 datos + 1 módulo de borde negro por lado
+# Modo --tapa: agujeros M3 de la tapa medidos en planosCorte_3mm.DXF, en mm
+# desde la esquina superior izquierda del cuadrado negro de TAPA_SIZE (que
+# queda de y=24.64 a 100.64 y centrado en x=49.69 en las coordenadas de la
+# tapa). Están a 6 mm de los bordes, dentro del anillo exterior de 12.67 mm.
+TAPA_SIZE = 76.0
+TAPA_SCREWS = [(18.5, 6.0), (57.5, 6.0), (18.5, 70.0), (57.5, 70.0)]
+TAPA_SCREW_D = 3.2
 
 
 def markerMatrix(markerId):
@@ -206,21 +221,83 @@ def generateSheet(ids, size, gap=3.0, margin=5.0):
     return path, sheetW, sheetH, islandsAll
 
 
+def generateTapaSheet(ids, size, gap=3.0, margin=5.0):
+    """Lámina de capas negras para la tapa del robot (modo --tapa).
+
+    La base blanca es la tapa misma: la pieza de 100 x 107.5 mm de
+    Chassis/2D_Files/planosCorte_3mm.DXF cortada en acrílico blanco de 1.5mm.
+    Encima va este cuadrado negro de 1.5mm con los 4 agujeros M3 de la tapa,
+    que con size=76 caen en el anillo exterior (negro en todos los ids) y
+    centran la pieza solos. El marcador va girado para que su +x (lo que la
+    Base toma como rumbo) apunte al frente: arriba en el SVG = lado de las
+    esquinas redondeadas de la tapa.
+    """
+    module = size / MODULES
+    cols = 4
+    rows = (len(ids) + cols - 1) // cols
+    sheetW = 2 * margin + cols * size + (cols - 1) * gap
+    sheetH = 2 * margin + rows * size + (rows - 1) * gap
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" '
+           f'width="{sheetW:.3f}mm" height="{sheetH:.3f}mm" '
+           f'viewBox="0 0 {sheetW:.3f} {sheetH:.3f}">\n')
+    islandsAll = {}
+    for i, markerId in enumerate(ids):
+        x = margin + (i % cols) * (size + gap)
+        y = margin + (i // cols) * (size + gap)
+        black = np.rot90(markerMatrix(markerId))
+        svg += cutRect(x, y, size, size)
+        for r, c0, length in whiteRuns(black):
+            svg += cutRect(x + c0 * module, y + r * module, length * module, module)
+        for hx, hy in TAPA_SCREWS:
+            svg += (f'  <circle cx="{x + hx:.3f}" cy="{y + hy:.3f}" '
+                    f'r="{TAPA_SCREW_D / 2:.3f}" fill="none" stroke="red" '
+                    f'stroke-width="0.1"/>\n')
+        islands = blackIslands(black)
+        if islands:
+            islandsAll[markerId] = islands
+    svg += '</svg>\n'
+    path = os.path.join(OUTDIR, f'sheet_tapas_negro_{size:.0f}mm.svg')
+    with open(path, 'w') as f:
+        f.write(svg)
+    return path, sheetW, sheetH, islandsAll
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("ids", nargs="*", type=int, default=list(range(9)),
                     help="ids de marker a generar (default: 0-8)")
-    ap.add_argument("--size", type=float, default=80.0,
-                    help="lado exterior del borde negro en mm (default: 80)")
+    ap.add_argument("--size", type=float, default=None,
+                    help="lado exterior del borde negro en mm (default: 80, "
+                         "o 76 con --tapa)")
     ap.add_argument("--sheet", action="store_true",
                     help="una sola lámina con todos los cortes (blancas + negras)")
+    ap.add_argument("--tapa", action="store_true",
+                    help="capas negras para pegar sobre la tapa del robot en "
+                         "acrílico blanco, con los 4 agujeros de sus tornillos")
     a = ap.parse_args()
+    if a.size is None:
+        a.size = TAPA_SIZE if a.tapa else 80.0
 
     os.makedirs(OUTDIR, exist_ok=True)
     module = a.size / MODULES
     print(f"Marker {a.size:.0f}x{a.size:.0f}mm · módulo {module:.3f}mm · "
           f"base blanca {a.size + 2 * module:.3f}mm · salida: {OUTDIR}")
+
+    if a.tapa:
+        if a.size != TAPA_SIZE:
+            sys.exit(f"--tapa solo con --size {TAPA_SIZE:.0f}: los agujeros "
+                     f"están medidos para que caigan en el anillo negro de ese lado")
+        path, w, h, islands = generateTapaSheet(a.ids, a.size)
+        print(f"\nCapas negras (acrílico negro mate 1.5mm): {path}")
+        print(f"Tamaño requerido: {w:.0f} x {h:.0f} mm")
+        for markerId, cells in islands.items():
+            print(f"  ⚠ marker {markerId}: {len(cells)} celda(s) SUELTA(S) al "
+                  f"calar — recogerla y pegarla en su lugar")
+        print("Base blanca: la tapa de Chassis/2D_Files/planosCorte_3mm.DXF "
+              "cortada en acrílico\nblanco mate de 1.5mm. Las dos capas suman "
+              "los 3mm de la tapa original.")
+        return
 
     if a.sheet:
         path, w, h, islands = generateSheet(a.ids, a.size)
