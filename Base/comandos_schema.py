@@ -74,9 +74,17 @@ def _e(n, ops, req=True, ayuda=''): return Arg(n, 'enum', req, tuple(ops), ayuda
 
 
 NAV_KEYS = ('SEGMENT_DIST', 'ARRIVAL_THRESHOLD', 'PARKING_DIST', 'WHEEL_DIST',
-            'REALIGN', 'GOAL_DEADBAND', 'ARENA', 'YAW_SCALE')
+            'REALIGN', 'GOAL_DEADBAND', 'ARENA', 'FENCE', 'YAW_SCALE')
 
 COLORES = ('rojo', 'verde', 'azul')
+# Rectángulo de búsqueda de SEARCH_OBJECT y BASE.BUSCAR, en mm de la arena. Van
+# los cuatro o ninguno: el firmware solo lo toma si llega y1.
+_ZONA = tuple(_f(n, req=False, ayuda='zona de búsqueda, mm')
+              for n in ('x0', 'y0', 'x1', 'y1'))
+# Cuadrantes de la zona de búsqueda, como se ven en la ventana de la cámara (y
+# crece hacia abajo): Q1 arriba a la izquierda, Q2 arriba a la derecha, Q3 abajo
+# a la izquierda, Q4 abajo a la derecha. La Base los traduce a la zona en mm.
+CUADRANTES = ('Q1', 'Q2', 'Q3', 'Q4')
 
 
 # =============================================================================
@@ -124,9 +132,10 @@ SCHEMA: dict[str, Cmd] = {
     'CANCEL_CONGREGATION': Cmd('robot', (), 'Sale de congregación o formación.'),
 
     # --- percepción ---------------------------------------------------------
-    'SEARCH_OBJECT': Cmd('robot', (_e('color', COLORES),),
+    'SEARCH_OBJECT': Cmd('robot', (_e('color', COLORES), *_ZONA),
                          'UN robot patrulla buscando un objeto de ese color y '
-                         'avisa al encontrarlo.'),
+                         'avisa al encontrarlo. La zona x0,y0-x1,y1 es '
+                         'opcional; sin ella la Base pone la de búsqueda.'),
     'COLOR_READ': Cmd('robot', (_i('ganancia', req=False, ayuda='1, 4, 16 o 64'),
                                 _i('integracion_ms', req=False, ayuda='3 a 200')),
                       'Devuelve una lectura RGBC cruda para calibrar umbrales. '
@@ -202,7 +211,10 @@ SCHEMA: dict[str, Cmd] = {
     'BASE.BUSCAR':    Cmd('base', (_e('color', COLORES),
                                    _e('luego', ('detener', 'reunir'), req=False,
                                       ayuda="'reunir' si después todos deben "
-                                            "juntarse en el objeto")),
+                                            "juntarse en el objeto"),
+                                   _e('cuadrante', CUADRANTES, req=False,
+                                      ayuda='buscar solo en ese cuadrante; la '
+                                            'Base también acepta x0|y0|x1|y1')),
                           'TODOS los robots buscan un objeto de ese color; el '
                           'primero que lo encuentra avisa y los demás se '
                           'detienen. Con luego=reunir, después se juntan todos '

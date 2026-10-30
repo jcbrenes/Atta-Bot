@@ -82,7 +82,11 @@ HERRAMIENTAS = ('BASE.FORMATION', 'BASE.CONGREGATION', 'BASE.STATUS',
 # radio de MEET además lo confundía con las coordenadas: 'júntense en 1200,
 # 875' salía con radio=1200, y '1200 875' sin comas con x=875 y sin y (Webots,
 # 2026-09-23). La fórmula del firmware ya elige el radio según cuántos son.
-OCULTOS = {'GT': {'segmento_mm'}, 'MEET': {'radio'}}
+OCULTOS = {'GT': {'segmento_mm'}, 'MEET': {'radio'},
+           # La zona la pone la Base: el modelo no sabe dónde está la arena.
+           'SEARCH_OBJECT': {'x0', 'y0', 'x1', 'y1'},
+           # El cuadrante sale de la frase (_cuadrante), no del modelo.
+           'BASE.BUSCAR': {'cuadrante'}}
 
 # Argumentos requeridos por el firmware que el modelo ve como opcionales, con el
 # valor que va cuando la frase no lo dice. 'exploren la arena al azar' no trae
@@ -242,6 +246,26 @@ _PIDE_REUNIR = re.compile(r'j[uú]nt|re[uú]n|[uú]n[ae]n|unirse|agrup|congreg|'
                           re.I)
 
 
+def _cuadrante(frase: str) -> str | None:
+    """El cuadrante de la zona de búsqueda que nombra la frase, o None.
+
+    Se lee de la frase y no se le pide al modelo: con un opcional a la vista lo
+    inventaba (ver 'luego'). Vale 'Q2', 'cuadrante 2' o arriba/abajo con
+    izquierda/derecha, como se ve en la ventana de la cámara.
+    """
+    m = re.search(r'\b(?:q|cuadrante)\s*([1-4])\b', frase, re.I)
+    if m:
+        return f'Q{m.group(1)}'
+    arriba = re.search(r'arriba|superior', frase, re.I)
+    abajo = re.search(r'abajo|inferior', frase, re.I)
+    izq = re.search(r'izquierd', frase, re.I)
+    der = re.search(r'derech', frase, re.I)
+    if bool(arriba) == bool(abajo) or bool(izq) == bool(der):
+        return None
+    return {(True, True): 'Q1', (True, False): 'Q2',
+            (False, True): 'Q3', (False, False): 'Q4'}[(bool(arriba), bool(izq))]
+
+
 def _numeros(frase: str) -> set[float]:
     return {float(n) for n in re.findall(r'-?\d+(?:[.,]\d+)?',
                                          frase.replace(',', ' '))}
@@ -270,6 +294,11 @@ def _armar(llamada: dict[str, Any], frase: str, ids: list[str],
     if args.get('luego') == 'reunir' and not _PIDE_REUNIR.search(frase):
         avisos.append('no pediste que se junten: solo buscan y se detienen')
         args['luego'] = 'detener'
+    if clave == 'BASE.BUSCAR':
+        args.pop('cuadrante', None)
+        cuadrante = _cuadrante(frase)
+        if cuadrante:
+            args['cuadrante'] = cuadrante
 
     # Opcionales numéricos inventados: si el número no está en la frase, fuera.
     dichos = _numeros(frase)
@@ -343,6 +372,10 @@ def _armar(llamada: dict[str, Any], frase: str, ids: list[str],
     return destino, instruccion
 
 
+_DONDE = {'Q1': 'Q1 (arriba a la izquierda)', 'Q2': 'Q2 (arriba a la derecha)',
+          'Q3': 'Q3 (abajo a la izquierda)', 'Q4': 'Q4 (abajo a la derecha)'}
+
+
 def describir(destino: str, instruccion: str) -> str:
     """Un comando propuesto, dicho en palabras para quien no conoce la gramática.
 
@@ -356,7 +389,9 @@ def describir(destino: str, instruccion: str) -> str:
     quien = 'Todos los robots' if todos else f'El robot {destino}'
     if verbo == 'BUSCAR':
         texto = f'Todos los robots buscan un objeto {a[0]}'
-        if a[1:] == ['reunir']:
+        if len(a) > 2:
+            texto += f' en {_DONDE[a[2]]}'
+        if a[1:2] == ['reunir']:
             return texto + '; cuando uno lo encuentra, se juntan todos alrededor'
         return texto + '; cuando uno lo encuentra, todos se detienen'
     if verbo == 'FORMATION':
@@ -571,7 +606,7 @@ if __name__ == '__main__':
     for d, i in p.comandos:
         print(f'{d}.{i}')
     for a in p.avisos:
-        print(f'⚠ {a}')
+        print(f'Aviso: {a}')
     if p.texto:
         print(f'(sin comando) {p.texto}')
     print(f'[{p.segundos:.1f}s]')

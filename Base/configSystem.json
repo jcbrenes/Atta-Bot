@@ -2,7 +2,7 @@
         "vision_system": {
                 "camera_index": 2,
                 "camera_resolution": "1280x720",
-                "debug_resolution": "640x360",
+                "debug_resolution": "1280x720",
                 "path_cameraMatrix": "cameraMatrix.txt",
                 "path_distance": "dist.txt",
                 "mmPixel": "39/23",
@@ -24,6 +24,8 @@
                         2400,
                         1750
                 ],
+                "_comment_search_zone": "Zona de busqueda (x0, y0, x1, y1 en mm) que la Base manda con SEARCH_OBJECT y BUSCAR: lo que la camara ve, medido el 30-10 con Atta_1 en las esquinas visibles. Sin esta clave va la arena con 150 mm de margen.",
+                "search_zone_mm": [-10, 55, 2290, 1565],
                 "presets": {
                         "4": [
                                 2400,
@@ -46,7 +48,7 @@
                 "base_ip": "192.168.1.10",
                 "broadcast_ip": "192.168.1.255",
                 "port": 6060,
-                "network_interface": "enp3s0",
+                "network_interface": "wlan0",
                 "telemetry_port": 6070
         },
         "general": {

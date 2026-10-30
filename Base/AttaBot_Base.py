@@ -40,6 +40,29 @@ MEDIAN_WINDOW_S = 0.5
 # pesa lo acumulado y cuánto la lectura nueva (ver detectArucoMarkers).
 MARKER_SIDE_MEMORY = 0.98
 MARKER_SIDE_GAIN = 0.02
+# Color BGR y grosor de la zona de búsqueda en la ventana de depuración.
+SEARCH_ZONE_COLOR = (139, 0, 0)
+SEARCH_ZONE_THICKNESS = 5
+# Las medianas que la parten en cuadrantes, más finas que el borde.
+SEARCH_QUADRANT_THICKNESS = 2
+# Opacidad del sombreado de la zona de la búsqueda en curso, si es un cuadrante.
+SEARCH_ZONE_FILL_ALPHA = 0.25
+# Recorrido de cada robot en la ventana de depuración (ver Recorrido): puntos que
+# se guardan, paso mínimo entre dos y grosor. Las líneas van sin antialias: con 4
+# robots, gruesas y suavizadas costaban ~30 ms por cuadro, más de la mitad del
+# intervalo entre cuadros.
+TRAIL_MAX_POINTS = 4000
+TRAIL_MIN_STEP_MM = 15.0
+TRAIL_THICKNESS = 2
+# Panel de mapas debajo de la cámara en la ventana de depuración: margen, alto
+# del título y gris del fondo; celda de la grilla de zona recorrida.
+PANEL_MARGIN_PX = 14
+PANEL_TITLE_PX = 30
+PANEL_BACKGROUND = 238
+# Cada cuánto se redibuja el panel (s): a cada cuadro costaba ~10 ms con los
+# recorridos llenos, y 5 Hz alcanza para seguirlo a ojo.
+PANEL_REFRESH_S = 0.2
+COVERAGE_CELL_MM = 50.0
 # Identificación por giro: giro mínimo que cuenta, espera del READY, lectura de
 # la red, pausa al terminar y cada cuánto se informa lo que se ve.
 IDENT_TURN_DEG = 45
@@ -84,18 +107,25 @@ SLOT_WALL_MARGIN_MM = 250.0
 # Misión BUSCAR (ver Base._misionBuscar): espera máxima del hallazgo (la
 # patrulla del firmware, searchPatrolDurationMs), espera de la reunión, cada
 # cuánto se mira, pausa entre el alto y el MEET, y la geometría del anillo de
-# MEET del firmware (HandleMeet: separación entre slots y radio mínimo) más la
-# holgura con que se da por reunido a un robot. La holgura tiene que quedar por
-# DENTRO del staging, que el firmware pone 150mm afuera del anillo: con dos
-# diámetros (250mm) la misión daba por reunidos a robots que esperaban en el
-# staging sin haber entrado (Webots, 2026-10-06).
+# MEET (separación entre slots, la de HandleMeet en el firmware, y radio mínimo)
+# más la holgura con que se da por reunido a un robot. La holgura tiene que
+# quedar por DENTRO del staging, que el firmware pone 150mm afuera del anillo: con
+# dos diámetros (250mm) la misión daba por reunidos a robots que esperaban en el
+# staging sin haber entrado (Webots, 2026-10-06). El radio mínimo es el de la
+# misión y no el de HandleMeet (200mm): los IR ven el objeto a ~300mm de centro
+# a centro, así que con 200 el slot caía donde el robot ya lo esquiva, y dos de
+# cuatro deambularon 5 min sin estacionar (lab 30-10). Se manda como tercer
+# argumento de MEET.
 MISION_BUSQUEDA_S = 600.0
 MISION_REUNION_S = 120.0
 MISION_POLL_S = 0.5
 MISION_PAUSA_S = 0.3
 MEET_SLOT_SPACING_MM = 250.0
-MEET_MIN_RADIUS_MM = 200.0
+MEET_MIN_RADIUS_MM = 400.0
 MISION_HOLGURA_MM = 100.0
+# Margen contra las paredes de la zona de búsqueda por defecto, cuando el JSON no
+# trae 'search_zone_mm': el robot ve el objeto a ~150mm y la pared no es candidato.
+SEARCH_ZONE_MARGIN_MM = 150.0
 # Calibración con la cámara (ver Base.startCalibration): cada cuánto se mira la
 # cámara, ventana quieta de los extremos, pérdida del marcador que aborta,
 # quietud que da por terminada la maniobra, duración mínima, repeticiones,
@@ -177,6 +207,10 @@ _ROBOT_COLORS_BGR = [
     (190,  40, 190),  # 3: magenta
     ( 20, 190, 190),  # 4: amarillo
     ( 20, 130, 220),  # 5: naranja
+    (200, 200,  20),  # 6: celeste
+    ( 40,  80, 140),  # 7: marrón
+    (130, 130, 130),  # 8: gris
+    (150, 220, 100),  # 9: verde agua
 ]
 
 
@@ -224,7 +258,7 @@ _ROBOT_CMDS = {
     'DISPERSE':         '[separacion_mm]',
     'CANCEL_CONGREGATION': '',
     'ABORT_NAV':        '',
-    'SEARCH_OBJECT':    'rojo|verde|azul',
+    'SEARCH_OBJECT':    'rojo|verde|azul[|Q1..Q4 o x0|y0|x1|y1]',
     'COLOR_READ':       '[ganancia|integracion_ms]',
     'COLOR_WB':         '[R|G|B]  o  RESET',
     'COLOR_K':          '[k[|SAVE]]',
@@ -256,7 +290,7 @@ _BASE_CMDS = {
     'CALIBRATE':    'robotID',
     'CONGREGATION': 'liderID[|espaciado_mm]',
     'FORMATION':    'linea|cuna|circulo|liderID[|espaciado_mm]',
-    'BUSCAR':       'rojo|verde|azul[|detener|reunir]',
+    'BUSCAR':       'rojo|verde|azul[|detener|reunir][|Q1..Q4 o x0|y0|x1|y1]',
     'OCCLUDE':      'segundos   (solo --sim)',
     'AI':           'frase en lenguaje natural',
     'AI_OK':        '',
@@ -343,12 +377,44 @@ def videoWriter(frameResolution, numRobots, pathVideo, processInterval, frameQue
     if escritos >= 2 and primero is not None:
         transcurrido = time.time() - primero
         real = escritos / transcurrido if transcurrido > 0 else fps
-        print(f'✓ Video: {escritos} cuadros, {real:.2f} fps reales '
+        print(f'Video: {escritos} cuadros, {real:.2f} fps reales '
               f'(declarado {fps:.2f})')
         if abs(real - fps) > VIDEO_FPS_TOLERANCE * fps:
-            print(f'  ⚠ se va a reproducir {100 * (fps / real - 1):+.0f}% de '
+            print(f'  Aviso: se va a reproducir {100 * (fps / real - 1):+.0f}% de '
                   f'velocidad — para ubicar un instante usá el reloj impreso '
                   f'en el cuadro, no el del reproductor')
+
+
+class Recorrido(object):
+    """Recorrido de un robot para la ventana de depuración, en mm de la arena.
+
+    Los puntos viven en un arreglo numpy fijo y no en una lista: se dibujan en
+    cada cuadro, y convertir 4 recorridos de miles de puntos costaba más que el
+    resto del dibujo. Guarda un punto solo si el robot avanzó TRAIL_MIN_STEP_MM
+    desde el anterior; lleno, descarta la mitad más vieja.
+    """
+
+    def __init__(self):
+        self._pts = np.empty((TRAIL_MAX_POINTS, 2), dtype=np.float32)
+        self._n = 0
+
+    def add(self, x, y):
+        """Agrega (x, y) si queda lejos del último punto."""
+        if self._n and math.dist(self._pts[self._n - 1], (x, y)) < TRAIL_MIN_STEP_MM:
+            return
+        if self._n == TRAIL_MAX_POINTS:
+            mitad = TRAIL_MAX_POINTS // 2
+            self._pts[:mitad] = self._pts[self._n - mitad:self._n]
+            self._n = mitad
+        self._pts[self._n] = (x, y)
+        self._n += 1
+
+    def puntos(self):
+        """Los puntos guardados, del más viejo al más nuevo (vista, sin copiar)."""
+        return self._pts[:self._n]
+
+    def __len__(self):
+        return self._n
 
 
 class Robot(object):
@@ -493,6 +559,7 @@ class Robot(object):
         el recorte de la cámara: sin ella el firmware usa su valor por defecto
         para ubicar los slots, elegir el lado del escape y validar los destinos
         de GT, y con el recorte de la cámara rechazaría destinos alcanzables.
+        El recorte de la cámara va aparte, como cerca virtual del RANDOM_WALK.
 
         Parámetros:
         - ip (str): dirección IP del robot.
@@ -503,6 +570,8 @@ class Robot(object):
             instructions.append(f'NAV_CONFIG|WHEEL_DIST|{self.wheelDistance}')
         arenaW, arenaH = base.arenaMm()
         instructions.append(f'NAV_CONFIG|ARENA|{arenaW:.0f}|{arenaH:.0f}')
+        x0, y0, x1, y1 = base.searchZoneMm()
+        instructions.append(f'NAV_CONFIG|FENCE|{x0:.0f}|{y0:.0f}|{x1:.0f}|{y1:.0f}')
         base.sendInstruction(ip, instructions, False)
 
 
@@ -537,7 +606,7 @@ class SimVision(object):
         except OSError as e:
             raise Exception(f'Puerto de visión sim {visionPort} ocupado '
                             f'(¿otra base --sim corriendo?): {e}')
-        print(f'✓ Visión sim escuchando en 127.0.0.1:{visionPort} '
+        print(f'Visión sim escuchando en 127.0.0.1:{visionPort} '
               f'(feed CAM de base_camera.py)')
         self._recvLoop()
 
@@ -684,6 +753,17 @@ class Base(object):
         self._lastCorners = ()
         self._lastIds = None
         self._markerSidePx = None
+        # Profundidad de las tapas de los robots (mm, promedio exponencial), para
+        # proyectar al cuadro puntos de la arena (ver drawSearchZone).
+        self._robotDepthMm = None
+        # Zona de la última búsqueda enviada; None = la de por defecto.
+        self._zonaVista = None
+        self._debugWindowReady = False
+        # Recorrido de cada robot en mm de la arena, para la ventana de depuración.
+        self._trails = {}
+        # Celdas de la zona de búsqueda: ID del último robot que pasó, o -1.
+        self._coverage = None
+        self._panel, self._panelTime = None, 0.0
         self.originOffsetX = self.originOffsetY = 0.0
         self._originAnchor = None
         self._originHist = []
@@ -720,6 +800,81 @@ class Base(object):
         preset = presets.get(str(self.numRobots))
         arena = preset if preset else sc.get('arena_mm', [2400, 1750])
         return float(arena[0]), float(arena[1])
+
+
+    def searchZoneMm(self):
+        """Devuelve la zona de búsqueda por defecto de SEARCH_OBJECT y BUSCAR.
+
+        Sale de 'search_zone_mm' en 'scenario' si está; si no, la arena con
+        SEARCH_ZONE_MARGIN_MM de margen. Sin zona el firmware filtraba las paredes
+        con una arena que no coincidía con la real y se acercaba a leerles el
+        color, y salía del recorte de la cámara (lab 30-10).
+
+        Retorna:
+        - tuple: (x0, y0, x1, y1) en mm.
+        """
+        zona = self.scenarioConfig.get('search_zone_mm')
+        if zona:
+            return tuple(float(v) for v in zona)
+        ancho, alto = self.arenaMm()
+        m = SEARCH_ZONE_MARGIN_MM
+        return (m, m, ancho - m, alto - m)
+
+
+    def quadrantZoneMm(self, cuadrante):
+        """Devuelve un cuadrante de la zona de búsqueda por defecto.
+
+        Q1 arriba a la izquierda, Q2 arriba a la derecha, Q3 abajo a la izquierda y
+        Q4 abajo a la derecha, como se ven en la ventana de la cámara (y crece
+        hacia abajo).
+
+        Parámetros:
+        - cuadrante (str): 'Q1' a 'Q4', sin importar mayúsculas.
+
+        Retorna:
+        - tuple | None: (x0, y0, x1, y1) en mm, o None si no es un cuadrante.
+        """
+        n = {'Q1': 0, 'Q2': 1, 'Q3': 2, 'Q4': 3}.get(str(cuadrante).upper())
+        if n is None:
+            return None
+        x0, y0, x1, y1 = self.searchZoneMm()
+        xm, ym = (x0 + x1) / 2, (y0 + y1) / 2
+        xs = (x0, xm) if n % 2 == 0 else (xm, x1)
+        ys = (y0, ym) if n < 2 else (ym, y1)
+        return (xs[0], ys[0], xs[1], ys[1])
+
+
+    def _conZona(self, instruction, log):
+        """Agrega la zona de búsqueda por defecto a un SEARCH_OBJECT que no la trae.
+
+        Parámetros:
+        - instruction (str): la instrucción, sin destino.
+        - log (callable): dónde mostrar el error.
+
+        Retorna:
+        - str | None: la instrucción a mandar, o None si la zona vino a medias.
+        """
+        partes = [p.strip() for p in instruction.split('|') if p.strip() != '']
+        if not partes or partes[0].upper() != 'SEARCH_OBJECT':
+            return instruction
+        if len(partes) == 3 and self.quadrantZoneMm(partes[2]):
+            zona = self.quadrantZoneMm(partes[2])
+            self._zonaVista = zona
+            return '|'.join(partes[:2]) + ''.join(f'|{v:.0f}' for v in zona)
+        if len(partes) == 6:
+            try:
+                self._zonaVista = tuple(float(v) for v in partes[2:])
+            except ValueError:
+                pass
+            return instruction
+        if len(partes) != 2:
+            log('SEARCH_OBJECT lleva el color solo, con un cuadrante o con la zona '
+                'entera: SEARCH_OBJECT|rojo, SEARCH_OBJECT|rojo|Q2 o '
+                'SEARCH_OBJECT|rojo|x0|y0|x1|y1')
+            return None
+        zona = self.searchZoneMm()
+        self._zonaVista = None
+        return instruction + ''.join(f'|{v:.0f}' for v in zona)
 
 
     def cameraFovMm(self):
@@ -767,7 +922,7 @@ class Base(object):
         arenaW, arenaH = self.arenaMm()
         if not (0 <= x <= fovW and 0 <= y <= fovH):
             dentro = (0 <= x <= arenaW and 0 <= y <= arenaH)
-            self.log(f'⚠ Destino ({x:.0f},{y:.0f}) fuera del FOV de la cámara '
+            self.log(f'Aviso: Destino ({x:.0f},{y:.0f}) fuera del FOV de la cámara '
                      f'({fovW:.0f}x{fovH:.0f}mm)'
                      + (f' pero dentro de la arena ({arenaW:.0f}x{arenaH:.0f}mm): '
                         'el robot va a perder la pose al llegar. Activá EKF_NAV|1.'
@@ -868,7 +1023,7 @@ class Base(object):
             msg = (f'el marker de referencia {self.referenceMarkerId} se corrió '
                    f'{moved:.0f}mm durante {self.originResyncS:.0f}s — se re-ancla '
                    f'el origen. Las poses anteriores están en OTRO marco.')
-            self.log(f'⚠ [ORIGEN] {msg}')
+            self.log(f'Aviso: [ORIGEN] {msg}')
             if self._consoleLogWriter is not None:
                 self.addConcoleLog(round(now - self.startTime, 3), '-1', 'Base',
                                    f'ORIGIN_RESYNC|{moved:.0f}|{nx:.1f}|{ny:.1f}')
@@ -975,6 +1130,11 @@ class Base(object):
             rawPositions[key] = self._medianGate(key, raw_x, raw_y, angle_deg)
             self._markerSidePx = (side if self._markerSidePx is None
                                   else MARKER_SIDE_MEMORY * self._markerSidePx + MARKER_SIDE_GAIN * side)
+            if key != self.referenceMarkerId:
+                z = float(tvec[2][0]) * 1000.0
+                self._robotDepthMm = (z if self._robotDepthMm is None
+                                      else MARKER_SIDE_MEMORY * self._robotDepthMm
+                                      + MARKER_SIDE_GAIN * z)
 
         if self.referenceMarkerId and self.referenceMarkerId in rawPositions:
             ref_x, ref_y, _ = rawPositions[self.referenceMarkerId]
@@ -1043,6 +1203,212 @@ class Base(object):
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 100), 1, cv2.LINE_AA)
 
         return frame
+
+
+    def _arenaToPx(self, x, y):
+        """Proyecta un punto de la arena (mm) al píxel del cuadro.
+
+        Deshace el origen de detectArucoMarkers y proyecta con poseMatriz a la
+        profundidad de las tapas de los robots, que es donde se miden sus poses.
+        Solo vale con _robotDepthMm ya medido.
+
+        Parámetros:
+        - x, y (float): punto en mm de la arena.
+
+        Retorna:
+        - tuple: (u, v) en píxeles.
+        """
+        z = self._robotDepthMm
+        camX = x - self.originOffsetX + self.originXmm
+        camY = y - self.originOffsetY + self.originYmm
+        return (int(self.poseMatriz[0, 0] * camX / z + self.poseMatriz[0, 2]),
+                int(self.poseMatriz[1, 1] * camY / z + self.poseMatriz[1, 2]))
+
+
+    def drawTrails(self, frame):
+        """Dibuja sobre el cuadro el recorrido de cada robot, en su color.
+
+        Parámetros:
+        - frame (ndarray): cuadro BGR donde dibujar.
+        """
+        if self._robotDepthMm is None or self.poseMatriz is None:
+            return
+        z = self._robotDepthMm
+        f = np.array([self.poseMatriz[0, 0], self.poseMatriz[1, 1]]) / z
+        c = np.array([self.poseMatriz[0, 2], self.poseMatriz[1, 2]])
+        origen = np.array([self.originXmm - self.originOffsetX,
+                           self.originYmm - self.originOffsetY])
+        for rid, trail in self._trails.items():
+            if len(trail) < 2:
+                continue
+            # Lo mismo que _arenaToPx, para todo el recorrido de una vez.
+            uv = (trail.puntos() + origen) * f + c
+            cv2.polylines(frame, [uv.astype(np.int32).reshape(-1, 1, 2)], False,
+                          self._robotColor(rid), TRAIL_THICKNESS, cv2.LINE_8)
+
+
+    def _drawMap(self, img, ox, oy, w, h, cobertura):
+        """Dibuja la zona de búsqueda vista desde arriba en un rectángulo de img.
+
+        Misma orientación que la cámara: x a la derecha, y hacia abajo. Lleva los
+        cuadrantes y, si la última búsqueda fue en un cuadrante, lo sombrea. El
+        mapa del escenario suma el recorrido de cada robot y su pose (círculo con
+        el ID y una raya hacia donde mira); el de cobertura pinta cada celda de la
+        grilla del color del último robot que pasó por ella.
+
+        Parámetros:
+        - img (ndarray): panel BGR donde dibujar.
+        - ox, oy, w, h (int): rectángulo del mapa en img, en píxeles.
+        - cobertura (bool): True para el mapa de zona recorrida.
+        """
+        x0, y0, x1, y1 = self.searchZoneMm()
+        escala = min(w / (x1 - x0), h / (y1 - y0))
+        w, h = int((x1 - x0) * escala), int((y1 - y0) * escala)
+        # Se dibuja en la vista del rectángulo: lo que sale de la zona se recorta.
+        img, ox, oy = img[oy:oy + h, ox:ox + w], 0, 0
+
+        def mp(x, y):
+            """Punto de la arena (mm) → píxel del mapa."""
+            return int(ox + (x - x0) * escala), int(oy + (y - y0) * escala)
+
+        img[oy:oy + h, ox:ox + w] = 255
+        if cobertura and self._coverage is not None:
+            gh, gw = self._coverage.shape
+            paleta = np.array(_ROBOT_COLORS_BGR, dtype=np.uint8)
+            chica = np.full((gh, gw, 3), 255, dtype=np.uint8)
+            visto = self._coverage >= 0
+            chica[visto] = paleta[self._coverage[visto] % len(paleta)]
+            celda = COVERAGE_CELL_MM * escala
+            grande = cv2.resize(chica, (int(round(gw * celda)), int(round(gh * celda))),
+                                interpolation=cv2.INTER_NEAREST)
+            img[oy:oy + h, ox:ox + w] = grande[:h, :w]
+        if self._zonaVista and tuple(self._zonaVista) != (x0, y0, x1, y1):
+            a0, b0, a1, b1 = self._zonaVista
+            capa = img.copy()
+            cv2.rectangle(capa, mp(a0, b0), mp(a1, b1), SEARCH_ZONE_COLOR, -1)
+            img[:] = cv2.addWeighted(capa, SEARCH_ZONE_FILL_ALPHA, img,
+                                     1 - SEARCH_ZONE_FILL_ALPHA, 0)
+        cv2.rectangle(img, (ox, oy), (ox + w - 1, oy + h - 1), SEARCH_ZONE_COLOR, 2)
+        xm, ym = mp((x0 + x1) / 2, (y0 + y1) / 2)
+        cv2.line(img, (xm, oy), (xm, oy + h - 1), SEARCH_ZONE_COLOR, 1)
+        cv2.line(img, (ox, ym), (ox + w - 1, ym), SEARCH_ZONE_COLOR, 1)
+        for n, (u, v) in enumerate(((ox, oy), (xm, oy), (ox, ym), (xm, ym)), 1):
+            cv2.putText(img, f'Q{n}', (u + 5, v + 18), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55, SEARCH_ZONE_COLOR, 1, cv2.LINE_AA)
+        if cobertura:
+            return
+
+        for rid, trail in self._trails.items():
+            if len(trail) >= 2:
+                xy = (trail.puntos() - (x0, y0)) * escala + (ox, oy)
+                cv2.polylines(img, [xy.astype(np.int32).reshape(-1, 1, 2)], False,
+                              self._robotColor(rid), TRAIL_THICKNESS, cv2.LINE_8)
+        r = max(5, int(ROBOT_RADIUS_MM * escala))
+        for robot in self.robots.values():
+            x, y, ang = robot.previousPose
+            if x == -1:
+                continue
+            u, v = mp(x, y)
+            cv2.circle(img, (u, v), r, self._robotColor(robot.id), -1, cv2.LINE_AA)
+            hx = u + int(r * HEADING_LINE_FACTOR * math.cos(math.radians(ang)))
+            hy = v + int(r * HEADING_LINE_FACTOR * math.sin(math.radians(ang)))
+            cv2.line(img, (u, v), (hx, hy), (30, 30, 30), 2, cv2.LINE_AA)
+            cv2.putText(img, str(robot.id), (u + r + 2, v - r), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55, (30, 30, 30), 1, cv2.LINE_AA)
+
+
+    def drawMapsPanel(self, ancho):
+        """Arma el panel que va debajo de la cámara: el escenario y la zona recorrida.
+
+        Parámetros:
+        - ancho (int): ancho del panel en píxeles, el de la imagen de la cámara.
+
+        Retorna:
+        - ndarray: panel BGR.
+        """
+        x0, y0, x1, y1 = self.searchZoneMm()
+        m, titulo = PANEL_MARGIN_PX, PANEL_TITLE_PX
+        w = (ancho - 3 * m) // 2
+        h = int(w * (y1 - y0) / (x1 - x0))
+        panel = np.full((h + titulo + 2 * m, ancho, 3), PANEL_BACKGROUND, dtype=np.uint8)
+        cubierto = 0.0
+        if self._coverage is not None:
+            cubierto = 100.0 * float((self._coverage >= 0).mean())
+        for k, (texto, cobertura) in enumerate((
+                ('Escenario', False),
+                (f'Zona recorrida: {cubierto:.0f}%', True))):
+            ox = m + k * (w + m)
+            cv2.putText(panel, texto, (ox, m + titulo - 8), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.7, (40, 40, 40), 2, cv2.LINE_AA)
+            self._drawMap(panel, ox, m + titulo, w, h, cobertura)
+        cv2.putText(panel, 'c: borrar recorridos   q: cerrar', (ancho - m - 265, m + titulo - 8),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (90, 90, 90), 1, cv2.LINE_AA)
+        return panel
+
+
+    def _markCoverage(self, robot_id, x, y):
+        """Marca en la grilla de cobertura las celdas que cubre el robot en (x, y).
+
+        La grilla es de la zona de búsqueda en celdas de COVERAGE_CELL_MM y se crea
+        con la primera pose; un robot cubre las celdas a menos de su radio.
+
+        Parámetros:
+        - robot_id (str): ID del robot.
+        - x, y (float): posición en mm.
+        """
+        x0, y0, x1, y1 = self.searchZoneMm()
+        if self._coverage is None:
+            self._coverage = np.full((int(math.ceil((y1 - y0) / COVERAGE_CELL_MM)),
+                                      int(math.ceil((x1 - x0) / COVERAGE_CELL_MM))),
+                                     -1, dtype=np.int16)
+        gh, gw = self._coverage.shape
+        rad = ROBOT_RADIUS_MM / COVERAGE_CELL_MM
+        ci, cj = (x - x0) / COVERAGE_CELL_MM, (y - y0) / COVERAGE_CELL_MM
+        for j in range(max(0, int(cj - rad)), min(gh, int(cj + rad) + 1)):
+            for i in range(max(0, int(ci - rad)), min(gw, int(ci + rad) + 1)):
+                if (i + 0.5 - ci) ** 2 + (j + 0.5 - cj) ** 2 <= rad ** 2:
+                    self._coverage[j, i] = int(robot_id)
+
+
+    def drawSearchZone(self, frame):
+        """Dibuja la zona de búsqueda sobre el cuadro.
+
+        Es la inversa de detectArucoMarkers: cada esquina en mm de la arena vuelve
+        al plano de la cámara (deshaciendo el origen) a la profundidad de las tapas
+        de los robots, que es donde se miden sus poses, y se proyecta con
+        poseMatriz. Sin un robot visto todavía no hay profundidad y no se dibuja.
+        Las medianas la parten en cuadrantes, sin rótulo para no tapar la imagen:
+        los nombres Q1-Q4 van en los mapas del panel (ver drawMapsPanel). Si la
+        última búsqueda fue en otra zona (un cuadrante), se sombrea encima.
+
+        Parámetros:
+        - frame (ndarray): cuadro BGR donde dibujar.
+        """
+        if self._robotDepthMm is None or self.poseMatriz is None:
+            return
+        x0, y0, x1, y1 = self.searchZoneMm()
+        xm, ym = (x0 + x1) / 2, (y0 + y1) / 2
+        px = self._arenaToPx
+
+        if self._zonaVista and tuple(self._zonaVista) != (x0, y0, x1, y1):
+            a0, b0, a1, b1 = self._zonaVista
+            activa = np.array([px(a0, b0), px(a1, b0), px(a1, b1), px(a0, b1)],
+                              dtype=np.int32).reshape(-1, 1, 2)
+            capa = frame.copy()
+            cv2.fillPoly(capa, [activa], SEARCH_ZONE_COLOR)
+            cv2.addWeighted(capa, SEARCH_ZONE_FILL_ALPHA, frame,
+                            1 - SEARCH_ZONE_FILL_ALPHA, 0, dst=frame)
+
+        poligono = np.array([px(x0, y0), px(x1, y0), px(x1, y1), px(x0, y1)],
+                            dtype=np.int32).reshape(-1, 1, 2)
+        cv2.polylines(frame, [poligono], True, SEARCH_ZONE_COLOR,
+                      SEARCH_ZONE_THICKNESS, cv2.LINE_AA)
+        for a, b in (((xm, y0), (xm, y1)), ((x0, ym), (x1, ym))):
+            cv2.line(frame, px(*a), px(*b), SEARCH_ZONE_COLOR,
+                     SEARCH_QUADRANT_THICKNESS, cv2.LINE_AA)
+        u, v = poligono[0][0]
+        cv2.putText(frame, 'zona de busqueda', (int(u) + 8, int(v) + 22),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, SEARCH_ZONE_COLOR, 2, cv2.LINE_AA)
 
 
     # =========================================================================
@@ -1200,7 +1566,7 @@ class Base(object):
             ips[str(rid)] = ip
 
         if len(set(ips.values())) != len(ips):
-            print(f'[Setup] ⚠ IPs repetidas en configSystem.json: {ips} — '
+            print(f'[Setup] Aviso: IPs repetidas en configSystem.json: {ips} — '
                   f'se usa el giro de identificación')
             return False
 
@@ -1329,7 +1695,7 @@ class Base(object):
         """
         addr = interfaceIPv4(self.networkInterface)
         if addr is None:
-            print(f'⚠ La interfaz {self.networkInterface} no tiene IPv4 '
+            print(f'Aviso: La interfaz {self.networkInterface} no tiene IPv4 '
                   f'(¿cable desconectado?): se usa base_ip={self.baseIP} del JSON')
             return
         ip, mask, broadcast = addr
@@ -1345,7 +1711,7 @@ class Base(object):
                 continue
             otherAddr = interfaceIPv4(other)
             if otherAddr and subnet(otherAddr[0]) == subnet(ip):
-                print(f'⚠ {other} ({otherAddr[0]}) está en la misma red que '
+                print(f'Aviso: {other} ({otherAddr[0]}) está en la misma red que '
                       f'{self.networkInterface}: los robots pueden contestarle a esa IP '
                       f'y la Base no los oye. Desconectarla: nmcli dev disconnect {other}')
 
@@ -1380,9 +1746,9 @@ class Base(object):
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2**20)
             try:
                 self.sock.bind(('127.0.0.1', self.port))
-                print(f'✓ Socket UDP bind exitoso en 127.0.0.1:{self.port} (SIM)')
+                print(f'Socket UDP bind exitoso en 127.0.0.1:{self.port} (SIM)')
             except OSError as e:
-                print(f'✗ Puerto {self.port} ocupado: {e}')
+                print(f'Error: Puerto {self.port} ocupado: {e}')
                 print('  En modo sim la base debe iniciarse ANTES que Webots.')
                 print('  Cerrá Webots (flatpak kill com.cyberbotics.webots) y reintentá.')
                 raise
@@ -1401,28 +1767,28 @@ class Base(object):
         if platform.system() == 'Linux':
             try:
                 self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-                print('✓ SO_REUSEPORT habilitado (Linux)')
+                print('SO_REUSEPORT habilitado (Linux)')
             except AttributeError:
-                print('⚠ SO_REUSEPORT no disponible en esta versión de Python')
+                print('Aviso: SO_REUSEPORT no disponible en esta versión de Python')
 
             if self.networkInterface:
                 try:
                     self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
                                          self.networkInterface.encode())
-                    print(f'✓ Socket vinculado a interfaz {self.networkInterface}')
+                    print(f'Socket vinculado a interfaz {self.networkInterface}')
                 except (AttributeError, OSError) as e:
-                    print(f'⚠ No se pudo vincular a interfaz {self.networkInterface}: {e}')
+                    print(f'Aviso: No se pudo vincular a interfaz {self.networkInterface}: {e}')
 
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2**20)
 
         bindAddress = '0.0.0.0' if platform.system() == 'Linux' else self.baseIP
         try:
             self.sock.bind((bindAddress, self.port))
-            print(f'✓ Socket UDP bind exitoso en {bindAddress}:{self.port}')
+            print(f'Socket UDP bind exitoso en {bindAddress}:{self.port}')
             if bindAddress == '0.0.0.0':
                 print(f'  (Tráfico restringido a interfaz {self.networkInterface or "todas"})')
         except OSError as e:
-            print(f'✗ Error al hacer bind en {bindAddress}:{self.port}')
+            print(f'Error al hacer bind en {bindAddress}:{self.port}')
             print(f'  Motivo: {e}')
             raise
 
@@ -1526,7 +1892,7 @@ class Base(object):
         self.minMarkerSidePx = 15.0
 
         self.arucoDetector = cv2.aruco.ArucoDetector(arucoDict, arucoParams)
-        print(f'✓ Detector ArUco inicializado — DICT_4X4_50, marker: {self.markerSizeMm}mm')
+        print(f'Detector ArUco inicializado — DICT_4X4_50, marker: {self.markerSizeMm}mm')
 
 
     def configSimVision(self, configuration):
@@ -1558,7 +1924,7 @@ class Base(object):
         controlAddr = ('127.0.0.1', int(sc.get('control_port', 6059)))
         self.simVision = SimVision(self, visionPort, controlAddr)
         h, w = self.cameraResolution
-        print(f'✓ Visión SIM inicializada — frame {w}x{h}px @ {self.mmPixel}mm/px')
+        print(f'Visión SIM inicializada — frame {w}x{h}px @ {self.mmPixel}mm/px')
 
 
     def setCamera(self, configuration):
@@ -1605,7 +1971,7 @@ class Base(object):
                 if test_cam.isOpened():
                     camera_index = i
                     test_cam.release()
-                    print(f'✓ Cámara encontrada en índice {i}')
+                    print(f'Cámara encontrada en índice {i}')
                     break
 
             if camera_index is None:
@@ -1635,7 +2001,7 @@ class Base(object):
 
         af = self.camera.get(cv2.CAP_PROP_AUTOFOCUS)
         if af not in (0, 0.0, -1):
-            print(f'⚠ el autofocus NO quedó apagado (={af}) — si ves markers '
+            print(f'Aviso: el autofocus NO quedó apagado (={af}) — si ves markers '
                   f'intermitentes, apagalo a mano:\n'
                   f'  v4l2-ctl -d /dev/video{camera_index} '
                   f'-c focus_automatic_continuous=0 -c focus_absolute=0')
@@ -1643,7 +2009,7 @@ class Base(object):
         actual_fps = self.camera.get(cv2.CAP_PROP_FPS)
         actual_w   = int(self.camera.get(cv2.CAP_PROP_FRAME_WIDTH))
         actual_h   = int(self.camera.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        print(f'✓ Cámara: {actual_w}x{actual_h} @ {actual_fps:.0f} FPS')
+        print(f'Cámara: {actual_w}x{actual_h} @ {actual_fps:.0f} FPS')
         self.captureFps = actual_fps if actual_fps and actual_fps > 1 else None
 
         print('  Calentando cámara...', end='', flush=True)
@@ -1661,7 +2027,7 @@ class Base(object):
             print(f'  Exposición: blanco={white:.0f}/255 '
                   f'nitidez={cv2.Laplacian(gray, cv2.CV_64F).var():.0f}')
             if white < UNDEREXPOSED_WHITE:
-                print('  ⚠ imagen SUBEXPUESTA — el umbral adaptativo de ArUco '
+                print('  Aviso: imagen SUBEXPUESTA — el umbral adaptativo de ArUco '
                       'pierde margen; subí camera_controls.exposure en el JSON')
 
         if not self.camera.isOpened():
@@ -1714,8 +2080,12 @@ class Base(object):
 
         if self.debug:
             self.cameraDebug(frame)
-            if cv2.waitKey(1) & 0xFF == ord('q'):
+            tecla = cv2.waitKey(1) & 0xFF
+            if tecla == ord('q'):
                 self.debug = 'off'
+            elif tecla == ord('c'):
+                self._trails.clear()
+                self._coverage = None
 
         return frame
 
@@ -1733,11 +2103,25 @@ class Base(object):
         if self.gui is not None:
             return
         debugFrame = frame.copy() if self.simMode else self.drawArucoDebug(frame.copy())
+        if not self.simMode:
+            self.drawSearchZone(debugFrame)
+            self.drawTrails(debugFrame)
         resized = cv2.resize(debugFrame, self.debugResolution, interpolation=cv2.INTER_AREA)
+        ahora = time.time()
+        if (self._panel is None or self._panel.shape[1] != resized.shape[1]
+                or ahora - self._panelTime >= PANEL_REFRESH_S):
+            self._panel, self._panelTime = self.drawMapsPanel(resized.shape[1]), ahora
+        vista = cv2.vconcat([resized, self._panel])
         try:
-            cv2.imshow('Debug ArUco', resized)
+            if not self._debugWindowReady:
+                # WINDOW_NORMAL: se agranda arrastrando el borde; KEEPRATIO: sin
+                # franjas vacías arriba y abajo.
+                cv2.namedWindow('Debug ArUco', cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+                cv2.resizeWindow('Debug ArUco', vista.shape[1], vista.shape[0])
+                self._debugWindowReady = True
+            cv2.imshow('Debug ArUco', vista)
         except cv2.error:
-            print('⚠ cv2 sin soporte de ventanas — debug visual desactivado '
+            print('Aviso: cv2 sin soporte de ventanas — debug visual desactivado '
                   '(la vista queda en Webots)')
             self.debug = False
 
@@ -1879,6 +2263,8 @@ class Base(object):
             if displacement is not None:
                 x, y, angle = robot.previousPose
                 self._paintCoverage(resultsFrame, robot.id, x, y)
+                self._trails.setdefault(robot.id, Recorrido()).add(x, y)
+                self._markCoverage(robot.id, x, y)
 
                 instruction = f'POSE|{x}|{y}|{angle}'
                 self.sendInstruction(robot.IP, [instruction], False)
@@ -2037,7 +2423,7 @@ class Base(object):
             self.frameQueue.put(None)
             self.videoThread.join(timeout=VIDEO_CLOSE_TIMEOUT_S)
             if self.videoThread.is_alive():
-                print('⚠ el grabador de video no terminó en 10s — '
+                print('Aviso: el grabador de video no terminó en 10s — '
                       'el .avi puede quedar truncado')
 
         try:
@@ -2238,7 +2624,7 @@ class Base(object):
                 try:
                     self.sendInstructionBroadcast(instruction)
                 except OSError as e:
-                    print(f"⚠ Error al reenviar broadcast: {e}")
+                    print(f"Error al reenviar broadcast: {e}")
                     break
 
         return list(robotsIPs)
@@ -2307,7 +2693,7 @@ class Base(object):
             now = time.time()
             if now - self._lastSendErrorLog >= SEND_ERROR_LOG_INTERVAL_S:
                 self._lastSendErrorLog = now
-                self.log(f'⚠ no se pudo enviar a {ip}: {e} [log 1/2s]')
+                self.log(f'Aviso: no se pudo enviar a {ip}: {e} [log 1/2s]')
 
 
     @runOnThread
@@ -2350,7 +2736,7 @@ class Base(object):
             try:
                 self._handleUdpMessage(data, addr)
             except Exception as e:
-                self.log(f'⚠ Mensaje descartado de {addr[0]}:{addr[1]} '
+                self.log(f'Aviso: Mensaje descartado de {addr[0]}:{addr[1]} '
                          f'({type(e).__name__}: {e}): {data[:80]!r}')
 
 
@@ -2431,7 +2817,7 @@ class Base(object):
                     self.simVision.sendControl(f'COLOR_QUERY.{id}')
 
             elif command == 'OBJECT_FOUND':
-                self.log(f'🎯 {name} encontró un objeto: {message}')
+                self.log(f'{name} encontró un objeto: {message}')
                 mision = self._mision
                 if (mision and robotFound and len(parts) >= 5
                         and not mision['hallazgo'].is_set()):
@@ -2480,7 +2866,7 @@ class Base(object):
 
         waited = time.time() - started
         if x == -1:
-            self.log(f'⚠ {robot.name}: sin detección ArUco tras '
+            self.log(f'Aviso: {robot.name}: sin detección ArUco tras '
                      f'{waited * 1000:.0f}ms — sin responder, el robot va a '
                      f'reintentar')
             return
@@ -2536,7 +2922,7 @@ class Base(object):
         inset = SLOT_WALL_MARGIN_MM
         if not all(inset <= sx <= maxX - inset and inset <= sy <= maxY - inset
                    for sx, sy in (slotPos(i) for i in range(n))):
-            print(f'⚠ El anillo nominal (r={spacing:.0f}mm) roza los bordes con el '
+            print(f'Aviso: El anillo nominal (r={spacing:.0f}mm) roza los bordes con el '
                   f'líder en ({lx:.0f},{ly:.0f}); cada robot ajustará su slot. '
                   f'Para menos rodeos, acercá el líder al centro.')
 
@@ -2652,10 +3038,10 @@ class Base(object):
             fuera = culpables(0.0)
             if fuera and shape == 'linea' and not culpables(90.0):
                 axis = 90.0
-                print('⚠ La fila perpendicular no cabe — usando el eje del '
+                print('Aviso: La fila perpendicular no cabe — usando el eje del '
                       'heading del líder (columna)')
             elif fuera:
-                print(f'✗ La formación {shape} no cabe con el líder en '
+                print(f'Error: La formación {shape} no cabe con el líder en '
                       f'({lx:.0f},{ly:.0f}). Arena {maxX:.0f}x{maxY:.0f}mm, '
                       f'margen {inset:.0f}mm:')
                 for idx, sx, sy, exceso in fuera:
@@ -2691,7 +3077,7 @@ class Base(object):
 
         if invisibles:
             nombres = ', '.join(self.robots[r].name for r in invisibles)
-            print(f'⚠ {nombres} sin marker visible: se les asigna el slot que '
+            print(f'Aviso: {nombres} sin marker visible: se les asigna el slot que '
                   f'sobra, no el más cercano. Pueden cruzarse con los demás.')
 
         self.congregationActive = True
@@ -3018,7 +3404,7 @@ class Base(object):
                 return
             self.sendInstruction(robotIP, [f'NAV_CONFIG|YAW_SCALE|{yawScale:.4f}|SAVE'], False)
             yawSaved = True
-            print(f'[Calib] ✓ yaw_scale={yawScale:.4f} guardado en flash')
+            print(f'[Calib] yaw_scale={yawScale:.4f} guardado en flash')
             time.sleep(CALIB_PAUSE_S)
 
             self.sendInstruction(robotIP, [f'SETPPR|{nominalPPR:.0f}|TEMP'], False)
@@ -3055,7 +3441,7 @@ class Base(object):
                 return
             self.sendInstruction(robotIP, [f'SETPPR|{newPPR:.1f}|SAVE'], False)
             pprSaved = True
-            print(f'[Calib] ✓ PPR={newPPR:.1f} guardado en flash (medido {measured:.1f}mm/500mm)')
+            print(f'[Calib] PPR={newPPR:.1f} guardado en flash (medido {measured:.1f}mm/500mm)')
             print(f'[Calib] === Robot {robotID} calibrado: yaw_scale={yawScale:.4f}, PPR={newPPR:.1f} ===')
         finally:
             for s in ('L', 'R', 'C'):
@@ -3185,7 +3571,12 @@ class Base(object):
 
         if robotId == 'BASE':
             self._dispatchBase(instruction, log)
-        elif robotId == 'BROADCAST':
+            return
+
+        instruction = self._conZona(instruction, log)
+        if instruction is None:
+            return
+        if robotId == 'BROADCAST':
             self.warnIfOutsideFov(instruction)
             self._warnUnknownVerb(instruction, log)
             if self._mision and instruction.strip().upper() == 'ABORT_NAV':
@@ -3213,7 +3604,7 @@ class Base(object):
         """
         verbo = instruction.split('|')[0].strip().upper()
         if verbo and verbo not in _ROBOT_CMDS:
-            log(f"⚠ '{verbo}' no es un comando del firmware — se envía igual, "
+            log(f"Aviso: '{verbo}' no es un comando del firmware — se envía igual, "
                 f"pero el robot lo va a descartar sin avisar. BASE.HELP los lista.")
 
 
@@ -3238,7 +3629,7 @@ class Base(object):
         canonico = target + ('|' + '|'.join(args.split()) if args else '')
         if target not in self._legacyWarned:
             self._legacyWarned.add(target)
-            log(f"⚠ '{target}.{instruction}' es la forma vieja — ahora se "
+            log(f"Aviso: '{target}.{instruction}' es la forma vieja — ahora se "
                 f"escribe 'BASE.{canonico}'. Sigue andando por ahora.")
         return 'BASE', canonico
 
@@ -3298,10 +3689,20 @@ class Base(object):
 
         elif verbo == 'BUSCAR':
             color = args[0].lower() if args else ''
-            luego = args[1].lower() if len(args) > 1 else 'detener'
-            if color not in ('rojo', 'verde', 'azul') or luego not in ('detener', 'reunir'):
+            resto = args[1:]
+            luego = 'detener'
+            if resto and resto[0].lower() in ('detener', 'reunir'):
+                luego, resto = resto[0].lower(), resto[1:]
+            if len(resto) == 1 and self.quadrantZoneMm(resto[0]):
+                zona = self.quadrantZoneMm(resto[0])
+            else:
+                try:
+                    zona = tuple(float(v) for v in resto) if resto else self.searchZoneMm()
+                except ValueError:
+                    return formato()
+            if color not in ('rojo', 'verde', 'azul') or len(zona) != 4:
                 return formato()
-            self._misionBuscar(color, luego, log)
+            self._misionBuscar(color, luego, log, zona)
 
         elif verbo == 'AI':
             if not args:
@@ -3318,7 +3719,7 @@ class Base(object):
         elif verbo == 'AI_NO':
             if self._aiPendiente:
                 self._aiPendiente = []
-                log('🤖 Propuesta descartada')
+                log('[Agente] Propuesta descartada')
 
         elif verbo == 'OCCLUDE':
             if not self.simMode:
@@ -3361,32 +3762,32 @@ class Base(object):
         for rid in ids:
             x, y, ang = self.robots[rid].getPose()
             poses[rid] = None if x == -1 else (x, y, ang)
-        log(f'🤖 pensando: "{frase}"…')
+        log(f'[Agente] pensando: "{frase}"…')
         try:
             p = agente.proponer(frase, ids, poses, self.arenaMm())
         except ConnectionError as e:
-            return log(f'🤖 {e}')
+            return log(f'[Agente] {e}')
 
         for aviso in p.avisos:
-            log(f'🤖 ⚠ {aviso}')
+            log(f'[Agente] Aviso: {aviso}')
         if p.texto and not p.comandos:
-            log(f'🤖 (no propuso comando) {p.texto[:200]}')
+            log(f'[Agente] (no propuso comando) {p.texto[:200]}')
         if not p.comandos:
             self._aiPendiente = []
-            return log(f'🤖 sin comando que enviar [{p.segundos:.1f}s]')
+            return log(f'[Agente] sin comando que enviar [{p.segundos:.1f}s]')
 
         if p.comandos == [('BASE', 'STATUS')]:
             return self._dispatchBase('STATUS', log)
         self._aiPendiente = p.comandos
         for destino, instruccion in p.comandos:
-            log(f'🤖 propuesta: {agente.describir(destino, instruccion)}   '
+            log(f'[Agente] propuesta: {agente.describir(destino, instruccion)}   '
                 f'[{destino}.{instruccion}]')
-        log(f'🤖 [{p.segundos:.1f}s] BASE.AI_OK para enviarla, o una nueva '
+        log(f'[Agente] [{p.segundos:.1f}s] BASE.AI_OK para enviarla, o una nueva '
             f'BASE.AI|... para descartarla')
 
 
     @runOnThread
-    def _misionBuscar(self, color, luego, log):
+    def _misionBuscar(self, color, luego, log, zona):
         """Misión BUSCAR: todos buscan un color y, con luego='reunir', se juntan
         alrededor del primero que lo encuentre (corre en un hilo).
 
@@ -3405,6 +3806,7 @@ class Base(object):
         - color (str): rojo, verde o azul.
         - luego (str): 'detener' o 'reunir'.
         - log (callable): dónde mostrar los mensajes.
+        - zona (tuple): (x0, y0, x1, y1) en mm, donde buscan.
         """
         if self._mision:
             self._mision['cancelada'].set()
@@ -3412,21 +3814,25 @@ class Base(object):
                   'objeto': None}
         self._mision = mision
         try:
-            self.sendInstructionBroadcast([f'SEARCH_OBJECT|{color}'])
-            log(f'🔎 Misión: todos buscan {color}'
+            x0, y0, x1, y1 = zona
+            self._zonaVista = tuple(zona)
+            self.sendInstructionBroadcast(
+                [f'SEARCH_OBJECT|{color}|{x0:.0f}|{y0:.0f}|{x1:.0f}|{y1:.0f}'])
+            log(f'[Misión] Todos buscan {color} en ({x0:.0f},{y0:.0f})-'
+                f'({x1:.0f},{y1:.0f})'
                 + (' y después se reúnen ahí' if luego == 'reunir' else ''))
             t0 = time.time()
             while not mision['hallazgo'].wait(MISION_POLL_S):
                 if mision['cancelada'].is_set():
-                    return log('🔎 Misión cancelada')
+                    return log('[Misión] Cancelada')
                 if time.time() - t0 > MISION_BUSQUEDA_S:
                     self.sendInstructionBroadcast(['ABORT_NAV'])
-                    return log(f'🔎 Nadie encontró {color} en '
+                    return log(f'[Misión] Nadie encontró {color} en '
                                f'{MISION_BUSQUEDA_S:.0f}s; robots detenidos')
 
             rid, ox, oy, _ = mision['objeto']
             self.sendInstructionBroadcast(['ABORT_NAV'])
-            log(f'🔎 El robot {rid} encontró {color} en ({ox:.0f}, {oy:.0f}) a los '
+            log(f'[Misión] El robot {rid} encontró {color} en ({ox:.0f}, {oy:.0f}) a los '
                 f'{time.time() - t0:.0f}s; los demás se detienen')
             if luego != 'reunir':
                 return
@@ -3434,28 +3840,28 @@ class Base(object):
             ancho, alto = self.arenaMm()
             x, y = min(max(ox, 0.0), ancho), min(max(oy, 0.0), alto)
             time.sleep(MISION_PAUSA_S)
-            self.sendInstructionBroadcast([f'MEET|{x:.0f}|{y:.0f}'])
             n = len(self.robots)
             anillo = MEET_MIN_RADIUS_MM
             if n >= 2:
                 anillo = max(anillo, MEET_SLOT_SPACING_MM / (2 * math.sin(math.pi / n)))
+            self.sendInstructionBroadcast([f'MEET|{x:.0f}|{y:.0f}|{anillo:.0f}'])
             limite = anillo + MISION_HOLGURA_MM
-            log(f'🔎 Todos a reunirse en ({x:.0f}, {y:.0f})')
+            log(f'[Misión] Todos a reunirse en ({x:.0f}, {y:.0f})')
 
             t1 = time.time()
             while time.time() - t1 < MISION_REUNION_S:
                 if mision['cancelada'].wait(MISION_POLL_S):
-                    return log('🔎 Misión cancelada')
+                    return log('[Misión] Cancelada')
                 distancias = {}
                 for r, robot in self.robots.items():
                     px, py, _ = robot.getPose()
                     distancias[r] = None if px == -1 else math.hypot(px - x, py - y)
                 if all(d is not None and d <= limite for d in distancias.values()):
-                    return log(f'✅ Reunidos alrededor del objeto {color} en '
+                    return log(f'[Misión] Reunidos alrededor del objeto {color} en '
                                f'{time.time() - t1:.0f}s')
             estado = ', '.join(f'{r}: ' + ('no visible' if d is None else f'{d:.0f}mm')
                                for r, d in sorted(distancias.items()))
-            log(f'⏱ A los {MISION_REUNION_S:.0f}s no están todos a menos de '
+            log(f'[Misión] A los {MISION_REUNION_S:.0f}s no están todos a menos de '
                 f'{limite:.0f}mm del objeto ({estado})')
         finally:
             if self._mision is mision:
