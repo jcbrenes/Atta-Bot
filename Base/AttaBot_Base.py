@@ -710,6 +710,7 @@ class Base(object):
         """
         self.robots = {}
         self.markerToRobot = {}
+        self.markerSizeById = {}
         self.robotsConfig = {}
         self.numRobots = int
         self.debug = False
@@ -749,6 +750,9 @@ class Base(object):
         self.robotPositions = {}
         self.arucoDetector = None
         self.markerSizeMm = 80.0
+        # Lado del marcador de referencia (el 0), que puede no medir lo mismo que
+        # las tapas de los robots (ver _markerSizeFor).
+        self.referenceMarkerSizeMm = 80.0
         self.currentArucoDetections = {}
         self._lastCorners = ()
         self._lastIds = None
@@ -875,6 +879,35 @@ class Base(object):
         zona = self.searchZoneMm()
         self._zonaVista = None
         return instruction + ''.join(f'|{v:.0f}' for v in zona)
+
+
+    def _markerSizeFor(self, markerId):
+        """Devuelve el lado físico, en mm, del marcador con ese ID.
+
+        El marcador de referencia tiene su propio tamaño (reference_marker_size_mm),
+        un robot puede traer el suyo (marker_size_mm en su bloque de 'robots') y
+        todos los demás usan marker_size_mm de vision_system. Desde el 05-11 las tapas de los
+        robots miden 76 mm y el 0 sigue siendo el impreso de 100: con un solo
+        tamaño, solvePnP escalaba la pose de los robots ×1,32 respecto del centro
+        óptico.
+
+        Parámetros:
+        - markerId (str | int): ID del marcador tal como lo da el detector.
+
+        Retorna:
+        - float: lado del cuadrado negro en mm.
+        """
+        if self.referenceMarkerId is not None and str(markerId) == self.referenceMarkerId:
+            return self.referenceMarkerSizeMm
+        return self.markerSizeById.get(str(markerId), self.markerSizeMm)
+
+
+    def _squareObjectPoints(self, sizeMm):
+        """Devuelve las 4 esquinas de un marcador de lado sizeMm (en metros),
+        en el orden de corners de OpenCV, para solvePnP con IPPE_SQUARE."""
+        h = (sizeMm / 1000.0) / 2.0
+        return np.array([[-h, h, 0.0], [h, h, 0.0], [h, -h, 0.0], [-h, -h, 0.0]],
+                        dtype=np.float32)
 
 
     def cameraFovMm(self):
@@ -1093,16 +1126,10 @@ class Base(object):
         if ids is None:
             return detectedPoses
 
-        halfSize = (self.markerSizeMm / 1000.0) / 2.0
-        objectPoints = np.array([
-            [-halfSize,  halfSize, 0.0],
-            [ halfSize,  halfSize, 0.0],
-            [ halfSize, -halfSize, 0.0],
-            [-halfSize, -halfSize, 0.0]
-        ], dtype=np.float32)
-
         rawPositions = {}
         for i, marker_id in enumerate(ids.flatten()):
+            sizeMm = self._markerSizeFor(marker_id)
+            objectPoints = self._squareObjectPoints(sizeMm)
             imagePoints = corners[i][0].astype(np.float32)
             side = sum(float(np.linalg.norm(imagePoints[j] - imagePoints[(j + 1) % 4]))
                        for j in range(4)) / 4.0
@@ -1128,6 +1155,9 @@ class Base(object):
                 angle_deg = round(float(np.degrees(angle_rad) % 360), 1)
             key = self.markerToRobot.get(str(marker_id), str(marker_id))
             rawPositions[key] = self._medianGate(key, raw_x, raw_y, angle_deg)
+            # Lado equivalente al de un marcador de marker_size_mm, para que la
+            # escala de cameraFovMm no se mezcle entre tamaños.
+            side *= self.markerSizeMm / sizeMm
             self._markerSidePx = (side if self._markerSidePx is None
                                   else MARKER_SIDE_MEMORY * self._markerSidePx + MARKER_SIDE_GAIN * side)
             if key != self.referenceMarkerId:
@@ -1174,15 +1204,9 @@ class Base(object):
         if ids is not None:
             cv2.aruco.drawDetectedMarkers(frame, corners, ids)
 
-            halfSize = (self.markerSizeMm / 1000.0) / 2.0
-            objectPoints = np.array([
-                [-halfSize,  halfSize, 0.0],
-                [ halfSize,  halfSize, 0.0],
-                [ halfSize, -halfSize, 0.0],
-                [-halfSize, -halfSize, 0.0]
-            ], dtype=np.float32)
-
             for i, marker_id in enumerate(ids.flatten()):
+                sizeMm = self._markerSizeFor(marker_id)
+                objectPoints = self._squareObjectPoints(sizeMm)
                 imagePoints = corners[i][0].astype(np.float32)
                 success, rvec, tvec = cv2.solvePnP(
                     objectPoints, imagePoints,
@@ -1191,7 +1215,7 @@ class Base(object):
                 )
                 if success:
                     cv2.drawFrameAxes(frame, self.poseMatriz, None,
-                                      rvec, tvec, self.markerSizeMm / 1000.0 * 0.5)
+                                      rvec, tvec, sizeMm / 1000.0 * 0.5)
 
                     cx = int(np.mean(corners[i][0][:, 0]))
                     cy = int(np.mean(corners[i][0][:, 1]))
@@ -1658,6 +1682,15 @@ class Base(object):
         self.markerToRobot = {str(cfg['marker_id']): rid
                               for rid, cfg in self.robotsConfig.items()
                               if 'marker_id' in cfg}
+        # marker_size_mm por robot: para los que todavía llevan otro tamaño que el
+        # de vision_system (p. ej. el papel de 100 mientras no tienen la tapa de 76).
+        # Se registra con su ID y con su marker_id, por si todavía lleva el papel
+        # con su propio número.
+        self.markerSizeById = {}
+        for rid, cfg in self.robotsConfig.items():
+            if 'marker_size_mm' in cfg:
+                for mid in {str(rid), str(cfg.get('marker_id', rid))}:
+                    self.markerSizeById[mid] = float(cfg['marker_size_mm'])
 
 
     def generalConfig(self, configuration):
@@ -1864,6 +1897,8 @@ class Base(object):
         self.processInterval = configuration['frame_processing_interval']
 
         self.markerSizeMm = float(configuration['marker_size_mm'])
+        self.referenceMarkerSizeMm = float(configuration.get('reference_marker_size_mm',
+                                                             self.markerSizeMm))
         self.originXmm = float(configuration.get('origin_x_mm', 0))
         self.originYmm = float(configuration.get('origin_y_mm', 0))
         ref = configuration.get('reference_marker_id', '')
@@ -1892,7 +1927,8 @@ class Base(object):
         self.minMarkerSidePx = 15.0
 
         self.arucoDetector = cv2.aruco.ArucoDetector(arucoDict, arucoParams)
-        print(f'Detector ArUco inicializado — DICT_4X4_50, marker: {self.markerSizeMm}mm')
+        print(f'Detector ArUco inicializado — DICT_4X4_50, robots: {self.markerSizeMm:g} mm, '
+              f'referencia {self.referenceMarkerId}: {self.referenceMarkerSizeMm:g} mm')
 
 
     def configSimVision(self, configuration):
@@ -1911,6 +1947,8 @@ class Base(object):
         sc = self.simConfig
         self.processInterval = configuration['frame_processing_interval']
         self.markerSizeMm = float(configuration['marker_size_mm'])
+        self.referenceMarkerSizeMm = float(configuration.get('reference_marker_size_mm',
+                                                             self.markerSizeMm))
         self.debugResolution = tuple(map(int, configuration['debug_resolution'].split('x')))
         ref = configuration.get('reference_marker_id', '')
         self.referenceMarkerId = str(ref) if ref != '' else None
