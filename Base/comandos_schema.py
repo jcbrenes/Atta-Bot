@@ -77,6 +77,8 @@ NAV_KEYS = ('SEGMENT_DIST', 'ARRIVAL_THRESHOLD', 'PARKING_DIST', 'WHEEL_DIST',
             'REALIGN', 'GOAL_DEADBAND', 'ARENA', 'FENCE', 'YAW_SCALE')
 
 COLORES = ('rojo', 'verde', 'azul')
+REGLAS_CP = ('dmvd', 'dmmd', 'dc')
+CP_KEYS = ('RANGE', 'LOSS', 'DISS_MEAN', 'EXPL_SAMPLES', 'EXPL_MAX', 'LISTEN')
 # Rectángulo de búsqueda de SEARCH_OBJECT y BASE.BUSCAR, en mm de la arena. Van
 # los cuatro o ninguno: el firmware solo lo toma si llega y1.
 _ZONA = tuple(_f(n, req=False, ayuda='zona de búsqueda, mm')
@@ -136,6 +138,27 @@ SCHEMA: dict[str, Cmd] = {
                          'UN robot patrulla buscando un objeto de ese color y '
                          'avisa al encontrarlo. La zona x0,y0-x1,y1 es '
                          'opcional; sin ella la Base pone la de búsqueda.'),
+    # El firmware rechaza colores repetidos o fuera de COLORES y duraciones
+    # fuera de 10..3600 s; sin segundos son 600. La zona es la cerca virtual.
+    'SAMPLE': Cmd('robot', (_e('colorA', COLORES), _e('colorB', COLORES),
+                            _i('segundos', req=False, rango=(10, 3600))),
+                  'Muestreo en dos urnas: patrulla, lee el color de cada '
+                  'objeto que alcanza, lo cuenta como A, B o ninguno y sigue. '
+                  'Informa cada muestra (SAMPLE) y los totales al final '
+                  '(SAMPLE_END).'),
+    # Decisión colectiva sobre SAMPLE (ver HandleDecide). 'inicial' es colorA,
+    # colorB o azar; el firmware rechaza otro color.
+    'DECIDE': Cmd('robot', (_e('regla', REGLAS_CP), _e('colorA', COLORES),
+                            _e('colorB', COLORES),
+                            _e('inicial', COLORES + ('azar',), req=False),
+                            _i('segundos', req=False, rango=(10, 3600))),
+                  'Muestrea como SAMPLE y decide en grupo entre los dos '
+                  'colores: alterna explorar y difundir su opinión, y la '
+                  'ajusta con la regla (dmvd, dmmd o dc).'),
+    'CP_CONFIG': Cmd('robot', (_e('clave', CP_KEYS, req=False),
+                               _f('valor', req=False)),
+                     'Perillas de DECIDE: RANGE mm (0 = sin límite), LOSS %, '
+                     'DISS_MEAN s, EXPL_SAMPLES, EXPL_MAX s, LISTEN 0/1.'),
     'COLOR_READ': Cmd('robot', (_i('ganancia', req=False, ayuda='1, 4, 16 o 64'),
                                 _i('integracion_ms', req=False, ayuda='3 a 200')),
                       'Devuelve una lectura RGBC cruda para calibrar umbrales. '
@@ -219,6 +242,14 @@ SCHEMA: dict[str, Cmd] = {
                           'primero que lo encuentra avisa y los demás se '
                           'detienen. Con luego=reunir, después se juntan todos '
                           'alrededor del objeto.'),
+    'BASE.DECIDIR':   Cmd('base', (_e('regla', REGLAS_CP), _e('colorA', COLORES),
+                                   _e('colorB', COLORES),
+                                   _f('fraccionA', req=False, rango=(0, 1),
+                                      ayuda='fracción que empieza con colorA, '
+                                            'ej. 0.5; sin ella cada robot sortea'),
+                                   _i('segundos', req=False, rango=(10, 3600))),
+                          'Arranca DECIDE en todos los robots registrados y '
+                          'reparte las opiniones iniciales.'),
     'BASE.OCCLUDE':   Cmd('base', (_f('segundos'),),
                           'Simula pérdida de marcador. Solo con --sim.'),
     'BASE.AI':        Cmd('base', (_s('frase'),),

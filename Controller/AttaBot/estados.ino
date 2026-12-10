@@ -251,6 +251,10 @@ void StateRandomWalk() {
 	} else {
 		MessageDebugf("DEBUG: -1, ID: %s, Random Walk terminado",
 		              robotID.c_str());
+		if (search.sampling) {
+			FinishSampling("tiempo");
+			return;
+		}
 	}
 
 	state = READ_INSTRUCTION;
@@ -524,7 +528,9 @@ void StateActiveEvasion() {
 		obstacles.obstacleSensors = obstaclePatternCenter;
 	}
 
-	if (search.active && frontSensorInitialized) {
+	// Difundiendo no se muestrea (Valentini): el objeto se evade como cualquier
+	// obstaculo.
+	if (search.active && frontSensorInitialized && !decision.disseminating) {
 		// Hacia donde mira el sensor que disparo, con el signo de TURN
 		// (positivo antihorario): el contrario del rodeo de la tabla evade*.
 		int aimDeg = 0;
@@ -798,6 +804,10 @@ void StateSearchApproach() {
 		              "color listo=%d) — evadiendo",
 		              robotID.c_str(), frontSensor.readProximity(),
 		              (int)frontSensor.colorDataReady());
+		if (search.sampling) {
+			search.countTimeout++;
+			ReportSample("agotada", 0, 0, 0, 0);
+		}
 		SearchEvadeAndResume();
 		return;
 	}
@@ -813,6 +823,35 @@ void StateSearchApproach() {
 	}
 	uint16_t r, g, b, c;
 	frontSensor.getColorData(&r, &g, &b, &c);
+
+	// Muestreo en dos urnas: clasificar, contar, informar y seguir patrullando
+	// siempre, acierte o no. Con colorMatchK > 1 un canal no puede dominar a la
+	// vez en las dos urnas, asi que el orden de las preguntas no sesga.
+	if (search.sampling) {
+		const char *clase = "ninguno";
+		int urn = -1;
+		if (MatchColor(search.targetColor, r, g, b, c)) {
+			search.countA++;
+			clase = search.targetColor;
+			urn = 0;
+		} else if (MatchColor(search.colorB, r, g, b, c)) {
+			search.countB++;
+			clase = search.colorB;
+			urn = 1;
+		} else {
+			search.countNone++;
+		}
+		MessageDebugf("DEBUG: -1, ID: %s, SAMPLE: RGBC=%u,%u,%u,%u → %s",
+		              robotID.c_str(), r, g, b, c, clase);
+		ReportSample(clase, r, g, b, c);
+		// Puede pasar a difundir; SearchEvadeAndResume igual lo aleja del objeto.
+		if (urn >= 0) {
+			DecisionOnSample((uint8_t)urn);
+		}
+		SearchEvadeAndResume();
+		return;
+	}
+
 	bool match = MatchColor(search.targetColor, r, g, b, c);
 	MessageDebugf("DEBUG: -1, ID: %s, SEARCH: RGBC=%u,%u,%u,%u → %s",
 	              robotID.c_str(), r, g, b, c,
@@ -868,6 +907,7 @@ void loop() {
 	}
 	ReadUdpPackets();
 	ReadSensors();
+	DecisionTick();
 
 	if (imuAvailable && (millis() - lastImuRead >= imuReadInterval)) {
 		lastImuRead = millis();

@@ -34,6 +34,11 @@ inter-robot, el tiempo de convergencia (radio R) y el recorrido por robot:
     python analyze_logs.py --congregation --session <run> --layout 3_cajas --plot
     python analyze_logs.py --congregation --all --csv congregacion.csv
     python analyze_logs.py --congregation --radius 400 --hold 3   # ajustar R
+
+Modo percepción colectiva (SAMPLE / DECIDE, desde 2026-11-04): costo por
+muestra, relecturas, matriz de confusión contra los objetos reales, y consenso:
+    python analyze_logs.py --cp --session 05-11_10-00
+    python analyze_logs.py --cp --objeto rojo:1200,800 verde:600,400 --plot
 """
 
 import argparse
@@ -1982,6 +1987,315 @@ def run_vis(sessions, a):
                   f'{v["gap_max_s"]:>11.1f}s{err:>10}{marca}')
 
 
+# ── Percepción colectiva: SAMPLE y DECIDE ────────────────────────────────────
+# El firmware informa cada muestra y cada cambio de fase a la Base, y la Base lo
+# deja en el ConsoleLog junto con los comandos que mandó (filas CMD|...):
+#   SAMPLE|id|x|y|clase|R|G|B|C|nA|nB|ninguno|agotadas
+#   SAMPLE_END|id|colorA|nA|colorB|nB|ninguno|agotadas|motivo
+#   DECISION|id|fase|opinion|calidad|oidos|ronda|cambios
+# (x, y) de SAMPLE es el punto 100 mm frente al robot, donde debería estar el
+# objeto leído. Con --objeto la posición puntúa cada muestra contra la verdad.
+
+# Dos muestras de un mismo robot a menos de esto son el mismo objeto releído.
+CP_DEDUP_MM = 150.0
+# Una muestra se asigna al objeto real más cercano si está a menos de esto
+# (100 mm de proyección + error de pose + radio del objeto).
+CP_MATCH_MM = 250.0
+CP_RULES = ('dmvd', 'dmmd', 'dc')
+
+
+def load_cp(path):
+    """Eventos de muestreo y decisión de un ConsoleLog.
+
+    Retorna {'samples', 'ends', 'decisions', 'starts'}: listas de dicts por
+    evento. 'starts' son los SAMPLE/DECIDE que mandó la Base (t, robot o -1,
+    argumentos). Las filas que no parsean se saltan.
+    """
+    out = {'samples': [], 'ends': [], 'decisions': [], 'starts': []}
+    for t, rid, msg in load_console(path):
+        p = msg.split('|')
+        try:
+            if p[0] == 'SAMPLE' and len(p) >= 13:
+                out['samples'].append({
+                    't': t, 'robot': p[1], 'x': float(p[2]), 'y': float(p[3]),
+                    'clase': p[4], 'rgbc': tuple(int(v) for v in p[5:9])})
+            elif p[0] == 'SAMPLE_END' and len(p) >= 9:
+                out['ends'].append({
+                    't': t, 'robot': p[1], 'A': p[2], 'nA': int(p[3]),
+                    'B': p[4], 'nB': int(p[5]), 'ninguno': int(p[6]),
+                    'agotadas': int(p[7]), 'motivo': p[8]})
+            elif p[0] == 'DECISION' and len(p) >= 8:
+                out['decisions'].append({
+                    't': t, 'robot': p[1], 'fase': p[2], 'op': p[3],
+                    'q': float(p[4]), 'oidos': int(p[5]), 'ronda': int(p[6]),
+                    'cambios': int(p[7])})
+            elif p[0] == 'CMD' and len(p) >= 2 and p[1] in ('SAMPLE', 'DECIDE'):
+                out['starts'].append({'t': t, 'robot': rid, 'args': p[1:]})
+        except ValueError:
+            continue
+    return out
+
+
+def parse_objects(specs):
+    """['rojo:1200,800', ...] → [('rojo', 1200.0, 800.0), ...]; None si alguno no
+    parsea."""
+    objs = []
+    for spec in specs or []:
+        try:
+            color, xy = spec.split(':')
+            x, y = xy.split(',')
+            objs.append((color.lower(), float(x), float(y)))
+        except ValueError:
+            print(f'--objeto inválido: "{spec}" (esperado color:x,y en mm)')
+            return None
+    return objs
+
+
+def cp_sampling(ev, objects):
+    """Métricas de muestreo por robot.
+
+    El costo de una muestra es el tiempo activo dividido por las muestras
+    clasificadas (rojo/verde/azul): eso es lo que paga el enjambre por cada dato
+    que entra a la decisión. Las agotadas y las 'ninguno' también cuestan tiempo y
+    se cuentan aparte.
+    """
+    por_robot = {}
+    for s in ev['samples']:
+        por_robot.setdefault(s['robot'], []).append(s)
+    fines = {e['robot']: e['t'] for e in ev['ends']}
+    arranque = min((st['t'] for st in ev['starts']), default=None)
+
+    out = {}
+    for rid, ss in por_robot.items():
+        ss.sort(key=lambda s: s['t'])
+        t0 = arranque if arranque is not None else ss[0]['t']
+        t1 = fines.get(rid, ss[-1]['t'])
+        leidas = [s for s in ss if s['clase'] != 'agotada']
+        clasif = [s for s in leidas if s['clase'] != 'ninguno']
+        repetidas = 0
+        for i, s in enumerate(leidas):
+            if any(math.dist((s['x'], s['y']), (o['x'], o['y'])) < CP_DEDUP_MM
+                   for o in leidas[:i]):
+                repetidas += 1
+        conf, sin_objeto, vistos = {}, 0, set()
+        if objects:
+            for s in leidas:
+                d, k = min((math.dist((s['x'], s['y']), (ox, oy)), k)
+                           for k, (_c, ox, oy) in enumerate(objects))
+                if d > CP_MATCH_MM:
+                    sin_objeto += 1
+                    continue
+                vistos.add(k)
+                clave = (objects[k][0], s['clase'])
+                conf[clave] = conf.get(clave, 0) + 1
+        clases = {}
+        for s in ss:
+            clases[s['clase']] = clases.get(s['clase'], 0) + 1
+        out[rid] = {
+            'activo_s': t1 - t0, 'clases': clases, 'intentos': len(ss),
+            'clasificadas': len(clasif), 'repetidas': repetidas,
+            's_por_muestra': (t1 - t0) / len(clasif) if clasif else None,
+            'conf': conf, 'sin_objeto': sin_objeto, 'objetos_vistos': len(vistos),
+        }
+    return out
+
+
+def cp_decision(ev):
+    """Trayectoria de opiniones y consenso de un DECIDE.
+
+    Cada fila DECISION trae la opinión vigente del robot, así que la opinión de
+    cada uno es una función escalón del tiempo. El consenso es el primer instante
+    desde el cual todos los robots tienen la misma opinión hasta el final (el
+    primer 'fin', o el último evento si nadie terminó). Se mide desde la primera
+    exploración.
+    """
+    ds = sorted(ev['decisions'], key=lambda d: d['t'])
+    if not ds:
+        return None
+    robots = sorted({d['robot'] for d in ds}, key=lambda r: int(r))
+    t0 = ds[0]['t']
+    fines = [d['t'] for d in ds if d['fase'] == 'fin']
+    t_fin = min(fines) if fines else ds[-1]['t']
+
+    regla, A, B = None, None, None
+    for st in ev['starts']:
+        if st['args'][0] == 'DECIDE' and len(st['args']) >= 4:
+            regla, A, B = st['args'][1], st['args'][2], st['args'][3]
+            break
+    if A is None:
+        A = ds[0]['op']
+
+    actual, serie = {}, []
+    for d in ds:
+        if d['t'] > t_fin:
+            break
+        actual[d['robot']] = d['op']
+        if len(actual) == len(robots):
+            nA = sum(1 for o in actual.values() if o == A)
+            serie.append((d['t'] - t0, nA / len(robots), set(actual.values())))
+
+    t_cons, op_cons = None, None
+    for i in range(len(serie)):
+        if all(len(s[2]) == 1 for s in serie[i:]) and serie[i][2] == serie[-1][2]:
+            t_cons, op_cons = serie[i][0], next(iter(serie[i][2]))
+            break
+
+    decide = [d for d in ds if d['fase'] == 'decide']
+    final = {}
+    for d in ds:
+        if d['t'] <= t_fin or d['fase'] == 'fin':
+            final[d['robot']] = d['op']
+    return {
+        'regla': regla, 'A': A, 'B': B, 'robots': robots,
+        'duracion_s': t_fin - t0, 'serie': [(t, f) for t, f, _ in serie],
+        't_consenso_s': t_cons, 'op_consenso': op_cons,
+        'decisiones': len(decide),
+        'oidos_media': (sum(d['oidos'] for d in decide) / len(decide)
+                        if decide else None),
+        'sin_vecinos_pct': (100.0 * sum(1 for d in decide if d['oidos'] == 0)
+                            / len(decide) if decide else None),
+        'cambios': sum(max(d['cambios'] for d in ds if d['robot'] == r)
+                       for r in robots),
+        'final': final,
+        'sin_muestras': sum(1 for d in ds if d['fase'] == 'sin_muestras'),
+    }
+
+
+def print_cp(tag, samp, dec, objects):
+    print(f'\n=== {tag} ===')
+    if samp:
+        print('Muestreo por robot')
+        print(f'{"robot":>7}{"activo":>9}{"intentos":>10}{"clasif":>8}'
+              f'{"s/muestra":>11}{"ninguno":>9}{"agotadas":>10}{"repetidas":>11}')
+        for rid in sorted(samp, key=lambda r: int(r)):
+            m = samp[rid]
+            spm = f'{m["s_por_muestra"]:.0f}s' if m['s_por_muestra'] else '—'
+            print(f'  Atta_{rid:<2}{m["activo_s"]:>8.0f}s{m["intentos"]:>10}'
+                  f'{m["clasificadas"]:>8}{spm:>11}'
+                  f'{m["clases"].get("ninguno", 0):>9}'
+                  f'{m["clases"].get("agotada", 0):>10}{m["repetidas"]:>11}')
+        if objects:
+            verdad = sorted({c for c, _, _ in objects})
+            print(f'\nMatriz de confusión (filas = color real, columnas = leído); '
+                  f'{len(objects)} objetos')
+            for rid in sorted(samp, key=lambda r: int(r)):
+                m = samp[rid]
+                leidos = sorted({k[1] for k in m['conf']} | set(verdad))
+                print(f'  Atta_{rid}: objetos distintos leídos {m["objetos_vistos"]}, '
+                      f'lecturas lejos de todo objeto {m["sin_objeto"]}')
+                print('    ' + f'{"real":>8}' + ''.join(f'{c:>9}' for c in leidos))
+                for real in verdad:
+                    print('    ' + f'{real:>8}' + ''.join(
+                        f'{m["conf"].get((real, c), 0):>9}' for c in leidos))
+    if dec:
+        print(f'\nDecisión: {(dec["regla"] or "?").upper()} {dec["A"]} contra '
+              f'{dec["B"] or "?"}, {len(dec["robots"])} robots, '
+              f'{dec["duracion_s"]:.0f} s')
+        if dec['t_consenso_s'] is not None:
+            print(f'  Consenso en {dec["op_consenso"]} a los '
+                  f'{dec["t_consenso_s"]:.0f} s')
+        else:
+            print('  Sin consenso sostenido hasta el final')
+        if objects:
+            cuenta = {}
+            for c, _, _ in objects:
+                cuenta[c] = cuenta.get(c, 0) + 1
+            mayor = max(cuenta, key=cuenta.get)
+            if dec['op_consenso']:
+                ok = 'CORRECTO' if dec['op_consenso'] == mayor else 'INCORRECTO'
+                print(f'  Mayoría real: {mayor} ({cuenta}) → {ok}')
+        om = dec['oidos_media']
+        if om is None:
+            print('  Sin decisiones', end='')
+        else:
+            print(f'  {dec["decisiones"]} decisiones, vecinos oídos por decisión '
+                  f'{om:.1f}', end='')
+        if dec['sin_vecinos_pct'] is not None:
+            print(f', {dec["sin_vecinos_pct"]:.0f}% sin ningún vecino', end='')
+        print(f', {dec["cambios"]} cambios de opinión, '
+              f'{dec["sin_muestras"]} exploraciones sin muestras')
+        if dec['sin_vecinos_pct'] is not None and dec['sin_vecinos_pct'] > 50:
+            print('  (!) La mayoría de las decisiones no oyó a nadie: las difusiones '
+                  'no se cruzan. Probar CP_CONFIG|LISTEN|1 o subir DISS_MEAN.')
+        print('  Opinión final: ' + ', '.join(
+            f'Atta_{r}={dec["final"].get(r, "?")}' for r in dec['robots']))
+
+
+def plot_cp(tag, dec, out_path):
+    """Fracción de robots con la opinión A en el tiempo. Requiere matplotlib."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    ts = [t for t, _ in dec['serie']]
+    fs = [f for _, f in dec['serie']]
+    fig, ax = plt.subplots(figsize=(8, 3.5))
+    ax.step(ts, fs, where='post', color='#444444')
+    if dec['t_consenso_s'] is not None:
+        ax.axvline(dec['t_consenso_s'], color='#999999', ls='--', lw=1)
+    ax.set_ylim(-0.05, 1.05)
+    ax.set_xlabel('tiempo desde la primera exploración (s)')
+    ax.set_ylabel(f'fracción con {dec["A"]}')
+    ax.set_title(f'{tag} — {(dec["regla"] or "?").upper()}')
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
+def run_cp(sessions, a):
+    """Modo percepción colectiva: muestreo por robot y, si hubo DECIDE, la
+    trayectoria de opiniones y el consenso."""
+    objects = parse_objects(a.objeto)
+    if objects is None:
+        return
+    rows, alguna = [], False
+    for tag, _pos, con in sessions:
+        if con is None:
+            continue
+        ev = load_cp(con)
+        if not ev['samples'] and not ev['decisions']:
+            continue
+        alguna = True
+        samp = cp_sampling(ev, objects)
+        dec = cp_decision(ev)
+        print_cp(tag, samp, dec, objects)
+        if a.plot and dec and dec['serie']:
+            try:
+                out = os.path.join(BASE_DIR, f'cp_{tag}.png')
+                plot_cp(tag, dec, out)
+                print(f'  figura → {out}')
+            except ImportError:
+                print('  (matplotlib no disponible — omito la figura)')
+        for rid, m in samp.items():
+            rows.append({
+                'session': tag, 'robot': rid,
+                'regla': dec['regla'] if dec else '',
+                'n_robots': len(dec['robots']) if dec else len(samp),
+                'activo_s': round(m['activo_s'], 1), 'intentos': m['intentos'],
+                'clasificadas': m['clasificadas'],
+                's_por_muestra': (round(m['s_por_muestra'], 1)
+                                  if m['s_por_muestra'] else ''),
+                'ninguno': m['clases'].get('ninguno', 0),
+                'agotadas': m['clases'].get('agotada', 0),
+                'repetidas': m['repetidas'],
+                't_consenso_s': (round(dec['t_consenso_s'], 1)
+                                 if dec and dec['t_consenso_s'] is not None else ''),
+                'op_consenso': (dec['op_consenso'] or '') if dec else '',
+                'op_final': dec['final'].get(rid, '') if dec else '',
+            })
+    if not alguna:
+        print('Sin muestras ni decisiones en la(s) sesión(es). SAMPLE y DECIDE '
+              'existen desde el 2026-11-04.')
+    if a.csv and rows:
+        cols = ['session', 'robot', 'regla', 'n_robots', 'activo_s', 'intentos',
+                'clasificadas', 's_por_muestra', 'ninguno', 'agotadas',
+                'repetidas', 't_consenso_s', 'op_consenso', 'op_final']
+        with open(a.csv, 'w', newline='') as f:
+            w = csv.DictWriter(f, fieldnames=cols)
+            w.writeheader()
+            w.writerows(rows)
+        print(f'\nMétricas de percepción colectiva exportadas a {a.csv}')
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[1])
     ap.add_argument('--session', help='tag parcial, ej. 03-07_10-04 o SIM')
@@ -2026,6 +2340,12 @@ def main():
     ap.add_argument('--obstacle', nargs='*', metavar='X,Y',
                     help='posición(es) del obstáculo colocado (mm cámara) para el '
                          'modo --ir; sin esto, arena vacía ⇒ todo disparo = fantasma')
+    ap.add_argument('--cp', action='store_true',
+                    help='percepción colectiva: muestras de SAMPLE/DECIDE por '
+                         'robot, consenso y trayectoria de opiniones')
+    ap.add_argument('--objeto', nargs='*', metavar='COLOR:X,Y',
+                    help='objetos reales para --cp (mm cámara), ej. rojo:1200,800; '
+                         'con ellos sale la matriz de confusión por robot')
     a = ap.parse_args()
 
     sessions = find_sessions()
@@ -2061,6 +2381,10 @@ def main():
 
     if a.congregation:
         run_congregation(sessions, a)
+        return
+
+    if a.cp:
+        run_cp(sessions, a)
         return
 
     runs = []

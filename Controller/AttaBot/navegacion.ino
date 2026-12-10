@@ -712,3 +712,189 @@ bool IsRobotObstacle(float x2, float y2, float angle, int sensors, String id) {
 
 	return false;
 }
+
+// ============================================================================
+// DECISION COLECTIVA (DECIDE)
+// ============================================================================
+
+//******************************************************************************
+// Color de una urna, 0 = A y 1 = B.
+//******************************************************************************
+static const char *DecisionColor(uint8_t op) {
+	return op == 0 ? search.targetColor : search.colorB;
+}
+
+//******************************************************************************
+// Pinta el LED con el color de la opinion: tenue explorando, pleno difundiendo.
+// Asi la opinion de cada robot queda en el video de la camara.
+//******************************************************************************
+static void DecisionLed() {
+	const char *c = DecisionColor(decision.opinion);
+	int r = 0, g = 0, b = 0;
+	if (strcmp(c, "rojo") == 0) {
+		r = 255;
+	} else if (strcmp(c, "verde") == 0) {
+		g = 255;
+	} else {
+		b = 255;
+	}
+	int bright = decision.disseminating ? maxBrightness
+	                                    : maxBrightness / cpLedExploreDiv;
+	ledCtrl.SetSolid(r, g, b, bright);
+}
+
+//******************************************************************************
+// Informa a la Base un cambio de fase:
+// DECISION|id|fase|opinion|calidad|vecinos|ronda|cambios.
+//
+// @param phase explora, difunde, sin_muestras, decide o fin.
+//******************************************************************************
+static void DecisionReport(const char *phase) {
+	char buf[128];
+	snprintf(buf, sizeof(buf), "DECISION|%s|%s|%s|%.2f|%d|%u|%u",
+	         robotID.c_str(), phase, DecisionColor(decision.opinion),
+	         decision.quality, decision.heardCount, decision.rounds,
+	         decision.switches);
+	SendMessage(robots["Base"], buf);
+}
+
+//******************************************************************************
+// Empieza una exploracion: cuenta de cero y fija su tope.
+//******************************************************************************
+void DecisionStartExploration() {
+	decision.disseminating = false;
+	decision.explA = decision.explB = 0;
+	decision.heardCount = 0;
+	decision.phaseEndMs = millis() + (unsigned long)(cpExplMaxS * 1000.0f);
+	DecisionLed();
+	DecisionReport("explora");
+}
+
+//******************************************************************************
+// Cierra la exploracion y empieza a difundir.
+//
+// La calidad es la fraccion de las muestras de esta exploracion que dieron el
+// color de la opinion. La difusion dura un tiempo exponencial de media
+// cpDissMeanS * calidad: una opinion mejor sostenida se oye mas tiempo, que es
+// lo que hace converger a DMVD y DMMD hacia la urna mayoritaria. Sin muestras
+// no hay calidad que anunciar y se vuelve a explorar.
+//******************************************************************************
+static void DecisionStartDissemination() {
+	int total = decision.explA + decision.explB;
+	if (total == 0) {
+		DecisionReport("sin_muestras");
+		DecisionStartExploration();
+		return;
+	}
+	int own = decision.opinion == 0 ? decision.explA : decision.explB;
+	decision.quality = (float)own / total;
+	// random() entrega [0, 2^31-1); u en (0, 1] para que el log no explote.
+	float u = (random(1, 1000001)) / 1000000.0f;
+	float durS = -cpDissMeanS * decision.quality * logf(u);
+	decision.disseminating = true;
+	// Con LISTEN=1 lo oido explorando cuenta para la regla de esta ronda.
+	if (!cpListenAlways) {
+		decision.heardCount = 0;
+	}
+	decision.phaseEndMs = millis() + (unsigned long)(durS * 1000.0f);
+	decision.lastBroadcastMs = 0;
+	DecisionLed();
+	DecisionReport("difunde");
+}
+
+//******************************************************************************
+// Al terminar de difundir, aplica la regla con lo que oyo.
+//******************************************************************************
+static void DecisionApplyRule() {
+	uint8_t before = decision.opinion;
+	int n = decision.heardCount;
+	if (n > 0) {
+		if (decision.rule == RULE_DMVD) {
+			decision.opinion = decision.heard[random(n)].opinion;
+		} else if (decision.rule == RULE_DC) {
+			const NeighborOpinion &v = decision.heard[random(n)];
+			if (v.quality > decision.quality) {
+				decision.opinion = v.opinion;
+			}
+		} else {
+			int votesB = decision.opinion;
+			int votesA = 1 - decision.opinion;
+			for (int i = 0; i < n; i++) {
+				if (decision.heard[i].opinion == 0) {
+					votesA++;
+				} else {
+					votesB++;
+				}
+			}
+			if (votesA > votesB) {
+				decision.opinion = 0;
+			} else if (votesB > votesA) {
+				decision.opinion = 1;
+			}
+		}
+	}
+	decision.rounds++;
+	if (decision.opinion != before) {
+		decision.switches++;
+	}
+	DecisionReport("decide");
+}
+
+//******************************************************************************
+// Cuenta una muestra clasificada (0 = A, 1 = B) en la exploracion en curso.
+// Las que llegan difundiendo (una aproximacion que ya estaba en marcha) no
+// cuentan: la calidad es de la exploracion.
+//******************************************************************************
+void DecisionOnSample(uint8_t urn) {
+	if (!decision.active || decision.disseminating) {
+		return;
+	}
+	if (urn == 0) {
+		decision.explA++;
+	} else {
+		decision.explB++;
+	}
+	if (decision.explA + decision.explB >= cpExplSamples) {
+		DecisionStartDissemination();
+	}
+}
+
+//******************************************************************************
+// Reloj de la decision, una vez por vuelta del loop: repite el OPINION mientras
+// difunde y cambia de fase al vencer los plazos.
+//******************************************************************************
+void DecisionTick() {
+	if (!decision.active) {
+		return;
+	}
+	unsigned long now = millis();
+	if (decision.disseminating) {
+		if (decision.lastBroadcastMs == 0 ||
+		    now - decision.lastBroadcastMs >= cpBroadcastMs) {
+			decision.lastBroadcastMs = now;
+			char buf[80];
+			snprintf(buf, sizeof(buf), "OPINION|%s|%.0f|%.0f|%s|%.2f",
+			         robotID.c_str(), robotPose.x, robotPose.y,
+			         DecisionColor(decision.opinion), decision.quality);
+			SendMessage(robots["Broadcast"], buf);
+		}
+		if ((long)(now - decision.phaseEndMs) >= 0) {
+			DecisionApplyRule();
+			DecisionStartExploration();
+		}
+	} else if ((long)(now - decision.phaseEndMs) >= 0) {
+		DecisionStartDissemination();
+	}
+}
+
+//******************************************************************************
+// Cierra la decision con la opinion final (lo llama FinishSampling).
+//******************************************************************************
+void DecisionFinish() {
+	if (!decision.active) {
+		return;
+	}
+	DecisionReport("fin");
+	decision.Reset();
+	ledCtrl.SetOff();
+}

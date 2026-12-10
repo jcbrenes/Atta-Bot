@@ -421,6 +421,42 @@ const float searchWallMarginMm = 80.0f;
 // hacia el centro de la cerca virtual si llego al borde.
 const float searchReturnMoveMm = 300.0f;
 const unsigned long searchPatrolDurationMs = 600000;
+// SAMPLE: duracion del muestreo en dos urnas, en segundos. El tope es lo que
+// aguanta la bateria con margen.
+const long sampleDefaultS = 600;
+const long sampleMinS = 10;
+const long sampleMaxS = 3600;
+
+// DECIDE: perillas del experimento de decision colectiva. Viven en RAM y las
+// fija la Base con CP_CONFIG antes de cada corrida; al reiniciar vuelven a
+// estos valores.
+// - cpRangeMm: alcance de la comunicacion; un OPINION de un robot mas lejos se
+//   descarta. 0 = sin limite. La distancia sale de las poses de la camara, asi
+//   que el rango es exacto, cosa que un enlace IR real no permite.
+// - cpLossPct: probabilidad de perder cada OPINION recibido, en %.
+// - cpDissMeanS: media de la difusion con calidad 1 (la de Valentini es g).
+// - cpExplSamples: muestras clasificadas que cierran una exploracion.
+// - cpExplMaxS: tope de una exploracion que no junta esas muestras.
+// - cpListenAlways: 0 = escucha solo mientras difunde (Valentini); 1 = escucha
+//   todo el ciclo. Con pocos robots y muestras caras las difusiones casi no se
+//   cruzan y con 0 la regla puede quedarse sin vecinos.
+const float cpRangeMmDefault = 0.0f;
+const int cpLossPctDefault = 0;
+const float cpDissMeanSDefault = 30.0f;
+const int cpExplSamplesDefault = 2;
+const float cpExplMaxSDefault = 180.0f;
+float cpRangeMm = cpRangeMmDefault;
+int cpLossPct = cpLossPctDefault;
+float cpDissMeanS = cpDissMeanSDefault;
+int cpExplSamples = cpExplSamplesDefault;
+float cpExplMaxS = cpExplMaxSDefault;
+const int cpListenAlwaysDefault = 0;
+int cpListenAlways = cpListenAlwaysDefault;
+// Cada cuanto repite su OPINION un robot que difunde.
+const unsigned long cpBroadcastMs = 1000;
+// Brillo del LED de opinion: tenue explorando, pleno difundiendo.
+const int cpLedExploreDiv = 4;
+DecisionState decision;
 
 // Exposicion del canal de color del APDS9960: ganancia (1/4/16/64x) y tiempo de
 // integracion. Con el 4x/10 ms que deja begin() la arena da tan pocas cuentas
@@ -679,6 +715,15 @@ bool AcceptCameraPose(float newX, float newY, float newAngle);
 bool MatchColor(const char *target, uint16_t r, uint16_t g, uint16_t b,
                 uint16_t c);
 void SearchEvadeAndResume();
+void FinishSampling(const char *reason);
+bool StartSampling(const String &a, const String &b, long seconds,
+                   const char *who);
+void DecisionStartExploration();
+void DecisionOnSample(uint8_t urn);
+void DecisionTick();
+void DecisionFinish();
+void ReportSample(const char *clase, uint16_t r, uint16_t g, uint16_t b,
+                  uint16_t c);
 
 // ============================================================================
 // DIAGNÓSTICO E INTERRUPCIONES (ISR)

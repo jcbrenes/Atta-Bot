@@ -9,7 +9,7 @@ biblioteca.
 """
 import os
 os.environ['QT_QPA_PLATFORM'] = 'xcb'
-import cv2, json, math, re, sys, time, socket, threading, csv, queue, platform
+import cv2, json, math, random, re, sys, time, socket, threading, csv, queue, platform
 import numpy as np
 import readline
 from datetime import datetime
@@ -259,6 +259,9 @@ _ROBOT_CMDS = {
     'CANCEL_CONGREGATION': '',
     'ABORT_NAV':        '',
     'SEARCH_OBJECT':    'rojo|verde|azul[|Q1..Q4 o x0|y0|x1|y1]',
+    'SAMPLE':           'colorA|colorB[|segundos]',
+    'DECIDE':           'dmvd|dmmd|dc|colorA|colorB[|inicial][|segundos]',
+    'CP_CONFIG':        '[clave|valor]',
     'COLOR_READ':       '[ganancia|integracion_ms]',
     'COLOR_WB':         '[R|G|B]  o  RESET',
     'COLOR_K':          '[k[|SAVE]]',
@@ -291,6 +294,7 @@ _BASE_CMDS = {
     'CONGREGATION': 'liderID[|espaciado_mm]',
     'FORMATION':    'linea|cuna|circulo|liderID[|espaciado_mm]',
     'BUSCAR':       'rojo|verde|azul[|detener|reunir][|Q1..Q4 o x0|y0|x1|y1]',
+    'DECIDIR':      'dmvd|dmmd|dc|colorA|colorB[|fraccionA][|segundos]',
     'OCCLUDE':      'segundos   (solo --sim)',
     'AI':           'frase en lenguaje natural',
     'AI_OK':        '',
@@ -311,7 +315,8 @@ _CMD_GROUP = {
     'Movimiento':  ('MOVE', 'TURN', 'WAIT', 'RESET'),
     'Navegación':  ('GT', 'RANDOMW', 'ABORT_NAV'),
     'Enjambre':    ('MEET', 'DISPERSE', 'CONGREGATION', 'FORMATION',
-                    'CANCEL_CONGREGATION', 'SEARCH_OBJECT', 'COLOR_READ',
+                    'CANCEL_CONGREGATION', 'SEARCH_OBJECT', 'SAMPLE', 'DECIDE',
+                    'CP_CONFIG', 'COLOR_READ',
                     'COLOR_WB', 'COLOR_K'),
     'Sensores':    ('SENSOR_MASK', 'SENSOR_THRESHOLD', 'CLEAR_EVASION',
                     'RESET_EVASION'),
@@ -2866,7 +2871,41 @@ class Base(object):
                     except ValueError:
                         pass
 
-            elif command == 'CHECK_OBSTACLE':
+            elif command == 'SAMPLE':
+                # SAMPLE|id|x|y|clase|R|G|B|C|nA|nB|ninguno|agotadas. Completo
+                # queda en el log de consola; acá solo la línea corta.
+                if len(parts) >= 13:
+                    self.log(f'{name} muestra {parts[4]} en ({parts[2]},{parts[3]}) '
+                             f'[A {parts[9]} / B {parts[10]} / ninguno {parts[11]} '
+                             f'/ agotadas {parts[12]}]')
+                else:
+                    self.log(f'Mensaje de {name}: {message}')
+
+            elif command == 'SAMPLE_END':
+                # SAMPLE_END|id|colorA|nA|colorB|nB|ninguno|agotadas|motivo
+                if len(parts) >= 9:
+                    try:
+                        nA, nB = int(parts[3]), int(parts[5])
+                        frac = f'{nA / (nA + nB):.2f}' if nA + nB else '-'
+                    except ValueError:
+                        frac = '?'
+                    self.log(f'{name} terminó el muestreo ({parts[8]}): '
+                             f'{parts[2]} {parts[3]}, {parts[4]} {parts[5]}, '
+                             f'ninguno {parts[6]}, agotadas {parts[7]}; '
+                             f'fracción de {parts[2]} = {frac}')
+                else:
+                    self.log(f'Mensaje de {name}: {message}')
+
+            elif command == 'DECISION':
+                # DECISION|id|fase|opinion|calidad|vecinos|ronda|cambios. Solo se
+                # muestran las decisiones y el final; las demás fases quedan en el
+                # log de consola.
+                if len(parts) >= 8 and parts[2] in ('decide', 'fin'):
+                    self.log(f'{name} {parts[2]}: {parts[3]} (q={parts[4]}, '
+                             f'oyó {parts[5]}, ronda {parts[6]}, cambios {parts[7]})')
+
+            elif command in ('CHECK_OBSTACLE', 'OPINION'):
+                # Broadcasts entre robots; OPINION ya quedó en el log de consola.
                 return
 
             else:
@@ -3742,6 +3781,9 @@ class Base(object):
                 return formato()
             self._misionBuscar(color, luego, log, zona)
 
+        elif verbo == 'DECIDIR':
+            self._decidir(args, formato, log)
+
         elif verbo == 'AI':
             if not args:
                 return formato()
@@ -3825,6 +3867,50 @@ class Base(object):
 
 
     @runOnThread
+    def _decidir(self, args, formato, log):
+        """BASE.DECIDIR: arranca DECIDE en todos los robots registrados.
+
+        Con fraccionA reparte las opiniones iniciales: round(fraccionA * n) robots,
+        elegidos al azar, empiezan con colorA y el resto con colorB. Sin ella cada
+        robot sortea la suya. Las perillas (alcance, pérdida, tiempos) se fijan
+        antes con BROADCAST.CP_CONFIG.
+
+        Parámetros:
+        - args (list): regla, colorA, colorB y opcionales fraccionA, segundos.
+        - formato (callable): muestra la forma correcta.
+        - log (callable): dónde mostrar los mensajes.
+        """
+        if len(args) < 3:
+            return formato()
+        regla, colorA, colorB = args[0].lower(), args[1].lower(), args[2].lower()
+        if (regla not in ('dmvd', 'dmmd', 'dc') or colorA == colorB
+                or {colorA, colorB} - {'rojo', 'verde', 'azul'}):
+            return formato()
+        try:
+            fraccion = float(args[3]) if len(args) > 3 else None
+            segundos = int(args[4]) if len(args) > 4 else None
+        except ValueError:
+            return formato()
+        if fraccion is not None and not 0.0 <= fraccion <= 1.0:
+            return formato()
+        robots = [r for r in self.robots.values() if r.IP]
+        if not robots:
+            return log('[Decidir] No hay robots registrados')
+        if fraccion is None:
+            iniciales = ['azar'] * len(robots)
+        else:
+            nA = round(fraccion * len(robots))
+            iniciales = [colorA] * nA + [colorB] * (len(robots) - nA)
+            random.shuffle(iniciales)
+        cola = f'|{segundos}' if segundos is not None else ''
+        for robot, inicial in zip(robots, iniciales):
+            self.sendInstruction(robot.IP,
+                                 [f'DECIDE|{regla}|{colorA}|{colorB}|{inicial}{cola}'],
+                                 True)
+        reparto = ', '.join(f'{r.name}={i}' for r, i in zip(robots, iniciales))
+        log(f'[Decidir] {regla.upper()} {colorA} contra {colorB}: {reparto}')
+
+
     def _misionBuscar(self, color, luego, log, zona):
         """Misión BUSCAR: todos buscan un color y, con luego='reunir', se juntan
         alrededor del primero que lo encuentre (corre en un hilo).

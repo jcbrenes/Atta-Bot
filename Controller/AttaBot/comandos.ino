@@ -142,6 +142,7 @@ void HandleConfig(const std::array<String, 6> &arguments) {
 			frontSensor.enableColor(false);
 		}
 		search.Reset();
+		decision.Reset();
 		ekf.Reset();
 		blindNavSteps = 0;
 		state = STOP;
@@ -1189,6 +1190,9 @@ void HandleSearchObject(const std::array<String, 6> &arguments) {
 		SendMessage(robots["Base"], "SEARCH: APDS9960 no disponible");
 		return;
 	}
+	// Un SAMPLE o DECIDE en curso no debe sobrevivir con la urna B de antes.
+	search.Reset();
+	decision.Reset();
 	strncpy(search.targetColor, arguments[1].c_str(),
 	        sizeof(search.targetColor) - 1);
 	search.targetColor[sizeof(search.targetColor) - 1] = '\0';
@@ -1220,6 +1224,202 @@ void HandleSearchObject(const std::array<String, 6> &arguments) {
 	              search.hasZone ? search.zoneY0 : 0.0f,
 	              search.hasZone ? search.zoneX1 : arenaWidthMm,
 	              search.hasZone ? search.zoneY1 : arenaHeightMm);
+}
+
+//******************************************************************************
+// Arranca el muestreo en dos urnas: valida los colores y la duracion, y deja
+// al robot patrullando en RANDOM_WALK con el canal de color prendido.
+//
+// Si algo no vale contesta a la Base con el prefijo del comando que lo pidio.
+//
+// @param a Color de la urna A.
+// @param b Color de la urna B.
+// @param seconds Duracion del muestreo.
+// @param who Comando que lo pidio, para los mensajes ("SAMPLE", "DECIDE").
+//
+// @return true si arranco.
+//******************************************************************************
+bool StartSampling(const String &a, const String &b, long seconds,
+                   const char *who) {
+	char buf[96];
+	if (!frontSensorInitialized) {
+		snprintf(buf, sizeof(buf), "%s: APDS9960 no disponible", who);
+		SendMessage(robots["Base"], buf);
+		return false;
+	}
+	auto isColor = [](const String &s) {
+		return s == "rojo" || s == "verde" || s == "azul";
+	};
+	if (!isColor(a) || !isColor(b) || a == b) {
+		snprintf(buf, sizeof(buf),
+		         "%s: RECHAZADO, van dos colores distintos de rojo/verde/azul", who);
+		SendMessage(robots["Base"], buf);
+		return false;
+	}
+	if (seconds < sampleMinS || seconds > sampleMaxS) {
+		snprintf(buf, sizeof(buf), "%s: RECHAZADO, duracion fuera de %ld..%ld s",
+		         who, sampleMinS, sampleMaxS);
+		SendMessage(robots["Base"], buf);
+		return false;
+	}
+
+	search.Reset();
+	decision.Reset();
+	strncpy(search.targetColor, a.c_str(), sizeof(search.targetColor) - 1);
+	strncpy(search.colorB, b.c_str(), sizeof(search.colorB) - 1);
+	search.sampling = true;
+	search.sampleEndMs = millis() + (unsigned long)seconds * 1000UL;
+	search.active = true;
+	frontSensor.enableColor(true);
+	instructionList.clear();
+	fsmInstruction[0] = RANDOM_WALK;
+	fsmInstruction[1] = (unsigned long)seconds * 1000UL;
+	instructionList.push_back(fsmInstruction);
+	state = READ_INSTRUCTION;
+	MessageDebugf("DEBUG: -1, ID: %s, %s: %s contra %s durante %ld s",
+	              robotID.c_str(), who, search.targetColor, search.colorB, seconds);
+	return true;
+}
+
+//******************************************************************************
+// SAMPLE|colorA|colorB[|segundos]: muestreo en dos urnas para percepcion
+// colectiva.
+//
+// Patrulla como SEARCH_OBJECT, pero cada candidato que alcanza a leer lo
+// clasifica en A, B o ninguno, lo cuenta, lo informa con SAMPLE y sigue
+// patrullando; las aproximaciones agotadas tambien se cuentan. Termina a los
+// segundos pedidos (sampleDefaultS si no vienen) o con ABORT_NAV, y en los dos
+// casos manda SAMPLE_END con los totales. La zona es la cerca virtual
+// (NAV_CONFIG|FENCE): no caben otros cuatro argumentos.
+//
+// @param arguments Comando partido.
+//******************************************************************************
+void HandleSample(const std::array<String, 6> &arguments) {
+	long seconds = arguments[3] == "" ? sampleDefaultS : arguments[3].toInt();
+	StartSampling(arguments[1], arguments[2], seconds, "SAMPLE");
+}
+
+//******************************************************************************
+// DECIDE|regla|colorA|colorB[|inicial[|segundos]]: decision colectiva sobre el
+// muestreo en dos urnas.
+//
+// regla es dmvd, dmmd o dc (ver DecisionState). inicial es colorA, colorB o
+// azar (por defecto azar); la Base reparte las opiniones iniciales cuando el
+// experimento pide una proporcion fija. Muestrea como SAMPLE y ademas alterna
+// explorar y difundir; manda DECISION a la Base en cada cambio de fase y al
+// terminar. Las perillas (alcance, perdida, tiempos) van por CP_CONFIG.
+//
+// @param arguments Comando partido.
+//******************************************************************************
+void HandleDecide(const std::array<String, 6> &arguments) {
+	DecisionRule rule;
+	if (arguments[1] == "dmvd") {
+		rule = RULE_DMVD;
+	} else if (arguments[1] == "dmmd") {
+		rule = RULE_DMMD;
+	} else if (arguments[1] == "dc") {
+		rule = RULE_DC;
+	} else {
+		SendMessage(robots["Base"], "DECIDE: RECHAZADO, la regla es dmvd, dmmd o dc");
+		return;
+	}
+	const String &a = arguments[2];
+	const String &b = arguments[3];
+	const String inicial = arguments[4] == "" ? String("azar") : arguments[4];
+	if (inicial != a && inicial != b && inicial != "azar") {
+		SendMessage(robots["Base"],
+		            "DECIDE: RECHAZADO, la opinion inicial es colorA, colorB o azar");
+		return;
+	}
+	long seconds = arguments[5] == "" ? sampleDefaultS : arguments[5].toInt();
+	if (!StartSampling(a, b, seconds, "DECIDE")) {
+		return;
+	}
+	decision.active = true;
+	decision.rule = rule;
+	if (inicial == "azar") {
+		decision.opinion = random(2);
+	} else {
+		decision.opinion = (inicial == a) ? 0 : 1;
+	}
+	DecisionStartExploration();
+}
+
+//******************************************************************************
+// CP_CONFIG[|clave|valor]: perillas de DECIDE (RAM, no NVS). Claves: RANGE (mm,
+// 0 = sin limite), LOSS (% de OPINION perdidos), DISS_MEAN (s), EXPL_SAMPLES,
+// EXPL_MAX (s) y LISTEN (0/1). Sin argumentos solo informa. Contesta siempre
+// con todas.
+//
+// @param arguments Comando partido.
+//******************************************************************************
+void HandleCpConfig(const std::array<String, 6> &arguments) {
+	const String &key = arguments[1];
+	const String &val = arguments[2];
+	bool ok = true;
+	if (key == "") {
+		// solo informar
+	} else if (val == "") {
+		ok = false;
+	} else if (key == "RANGE" && val.toFloat() >= 0) {
+		cpRangeMm = val.toFloat();
+	} else if (key == "LOSS" && val.toInt() >= 0 && val.toInt() <= 100) {
+		cpLossPct = val.toInt();
+	} else if (key == "DISS_MEAN" && val.toFloat() > 0) {
+		cpDissMeanS = val.toFloat();
+	} else if (key == "EXPL_SAMPLES" && val.toInt() >= 1) {
+		cpExplSamples = val.toInt();
+	} else if (key == "EXPL_MAX" && val.toFloat() > 0) {
+		cpExplMaxS = val.toFloat();
+	} else if (key == "LISTEN" && (val == "0" || val == "1")) {
+		cpListenAlways = val.toInt();
+	} else {
+		ok = false;
+	}
+	char buf[128];
+	snprintf(buf, sizeof(buf),
+	         "CP_CONFIG%s: RANGE=%.0f LOSS=%d DISS_MEAN=%.1f EXPL_SAMPLES=%d "
+	         "EXPL_MAX=%.0f LISTEN=%d",
+	         ok ? "" : " RECHAZADO", cpRangeMm, cpLossPct, cpDissMeanS,
+	         cpExplSamples, cpExplMaxS, cpListenAlways);
+	SendMessage(robots["Base"], buf);
+}
+
+//******************************************************************************
+// OPINION|id|x|y|color|calidad: lo difunde un robot que esta en fase de
+// difusion. Lo escucha quien tambien difunde (o cualquiera con LISTEN=1), y lo
+// descarta si es propio,
+// si el emisor esta mas lejos que cpRangeMm, si el color no es de sus urnas o
+// por la perdida simulada cpLossPct.
+//
+// @param arguments Comando partido.
+//******************************************************************************
+void HandleOpinion(const std::array<String, 6> &arguments) {
+	if (!decision.active || (!decision.disseminating && !cpListenAlways)) {
+		return;
+	}
+	if (arguments[1] == robotID) {
+		return;
+	}
+	if (cpLossPct > 0 && random(100) < cpLossPct) {
+		return;
+	}
+	if (cpRangeMm > 0) {
+		float d = CalculateDistance(robotPose.x, robotPose.y,
+		                            arguments[2].toFloat(), arguments[3].toFloat());
+		if (d > cpRangeMm) {
+			return;
+		}
+	}
+	uint8_t op;
+	if (arguments[4] == search.targetColor) {
+		op = 0;
+	} else if (arguments[4] == search.colorB) {
+		op = 1;
+	} else {
+		return;
+	}
+	decision.Hear(arguments[1].toInt(), op, arguments[5].toFloat());
 }
 
 //******************************************************************************
@@ -1375,6 +1575,9 @@ void HandleColorK(const std::array<String, 6> &arguments) {
 //******************************************************************************
 void HandleAbortNav(const std::array<String, 6> &arguments) {
 	nav.Reset();
+	if (search.sampling) {
+		FinishSampling("abortado");
+	}
 	if (search.active && frontSensorInitialized) {
 		frontSensor.enableColor(false);
 	}
@@ -1497,6 +1700,14 @@ void DispatchCommand(String command) {
 		HandleResetEvasion(arguments);
 	} else if (command == "SEARCH_OBJECT") {
 		HandleSearchObject(arguments);
+	} else if (command == "SAMPLE") {
+		HandleSample(arguments);
+	} else if (command == "DECIDE") {
+		HandleDecide(arguments);
+	} else if (command == "CP_CONFIG") {
+		HandleCpConfig(arguments);
+	} else if (command == "OPINION") {
+		HandleOpinion(arguments);
 	} else if (command == "COLOR_READ") {
 		HandleColorRead(arguments);
 	} else if (command == "COLOR_WB") {

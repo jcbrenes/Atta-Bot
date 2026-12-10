@@ -122,9 +122,19 @@ bool MatchColor(const char *target, uint16_t r, uint16_t g, uint16_t b,
 //
 // Reemplaza la cola de instrucciones por el patron estandar de evasion
 // (retroceso, giro de searchEvadeTurnDeg a un lado al azar y avance corto) y una
-// patrulla RANDOM_WALK de searchPatrolDurationMs.
+// patrulla RANDOM_WALK de searchPatrolDurationMs. En un muestreo (SAMPLE) la
+// patrulla dura lo que le queda al muestreo, y si ya no queda nada lo termina.
 //******************************************************************************
 void SearchEvadeAndResume() {
+	unsigned long patrolMs = searchPatrolDurationMs;
+	if (search.sampling) {
+		long remainingMs = (long)(search.sampleEndMs - millis());
+		if (remainingMs <= 0) {
+			FinishSampling("tiempo");
+			return;
+		}
+		patrolMs = (unsigned long)remainingMs;
+	}
 	instructionList.clear();
 	fsmInstruction[0] = REVERSE;
 	fsmInstruction[1] = reverseDistance * 2;
@@ -136,7 +146,7 @@ void SearchEvadeAndResume() {
 	fsmInstruction[1] = searchEvadeAdvanceMm;
 	instructionList.push_back(fsmInstruction);
 	fsmInstruction[0] = RANDOM_WALK;
-	fsmInstruction[1] = searchPatrolDurationMs;
+	fsmInstruction[1] = patrolMs;
 	instructionList.push_back(fsmInstruction);
 	obstacles.Clear();
 	obstacleDetected = false;
@@ -146,6 +156,58 @@ void SearchEvadeAndResume() {
 	isEvading = true;
 	evasionStartTime = millis();
 	state = READ_INSTRUCTION;
+}
+
+//******************************************************************************
+// Cierra un muestreo en dos urnas y deja el robot quieto.
+//
+// Manda a la Base SAMPLE_END|id|colorA|nA|colorB|nB|ninguno|agotadas|motivo
+// con los contadores finales, apaga el canal de color y vacia la cola.
+//
+// @param reason Por que termino: "tiempo", "abortado".
+//******************************************************************************
+void FinishSampling(const char *reason) {
+	char buf[128];
+	snprintf(buf, sizeof(buf), "SAMPLE_END|%s|%s|%u|%s|%u|%u|%u|%s",
+	         robotID.c_str(), search.targetColor, search.countA, search.colorB,
+	         search.countB, search.countNone, search.countTimeout, reason);
+	SendMessage(robots["Base"], buf);
+	MessageDebugf("DEBUG: -1, ID: %s, SAMPLE: terminado (%s)", robotID.c_str(),
+	              reason);
+	DecisionFinish();
+	if (frontSensorInitialized) {
+		frontSensor.enableColor(false);
+	}
+	search.Reset();
+	instructionList.clear();
+	ConfigureHBridge(0, 0);
+	movementReady = true;
+	state = STOP;
+}
+
+//******************************************************************************
+// Informa a la Base una muestra del muestreo en dos urnas.
+//
+// SAMPLE|id|x|y|clase|R|G|B|C|nA|nB|ninguno|agotadas, con (x, y) el punto a
+// searchObjectAheadMm frente al robot (donde deberia estar el objeto) y los
+// contadores ya incluyendo esta muestra. La Base sabe donde estan los objetos y
+// con la posicion puntua cada muestra y detecta las repetidas.
+//
+// @param clase Color de la urna, "ninguno" o "agotada".
+// @param r Canal rojo crudo (0 si la aproximacion se agoto).
+// @param g Canal verde crudo.
+// @param b Canal azul crudo.
+// @param c Canal claro.
+//******************************************************************************
+void ReportSample(const char *clase, uint16_t r, uint16_t g, uint16_t b,
+                  uint16_t c) {
+	float ox = robotPose.x + searchObjectAheadMm * cos(DegToRad(robotPose.angle));
+	float oy = robotPose.y + searchObjectAheadMm * sin(DegToRad(robotPose.angle));
+	char buf[160];
+	snprintf(buf, sizeof(buf), "SAMPLE|%s|%.0f|%.0f|%s|%u|%u|%u|%u|%u|%u|%u|%u",
+	         robotID.c_str(), ox, oy, clase, r, g, b, c, search.countA,
+	         search.countB, search.countNone, search.countTimeout);
+	SendMessage(robots["Base"], buf);
 }
 
 //******************************************************************************
