@@ -35,7 +35,7 @@ CLI_CANDIDATOS = [
 def find_cli():
     cli = next((c for c in CLI_CANDIDATOS if os.path.isfile(c)), None)
     if cli is None:
-        sys.exit('✗ No encontré arduino-cli. Buscado en:\n  '
+        sys.exit('Error: No encontré arduino-cli. Buscado en:\n  '
                  + '\n  '.join(CLI_CANDIDATOS))
     return cli
 
@@ -49,12 +49,12 @@ def compilation_database(cli):
             capture_output=True, text=True)
         db = os.path.join(tmp, 'compile_commands.json')
         if not os.path.isfile(db):
-            sys.exit('✗ arduino-cli no generó la base de datos.\n'
+            sys.exit('Error: arduino-cli no generó la base de datos.\n'
                      + (r.stderr or r.stdout))
         entradas = json.load(open(db))
     sketch = next((e for e in entradas if e['file'].endswith('.ino.cpp')), None)
     if sketch is None:
-        sys.exit('✗ La base de datos no trae la entrada del sketch.')
+        sys.exit('Error: La base de datos no trae la entrada del sketch.')
     return sketch.get('arguments') or shlex.split(sketch['command'])
 
 
@@ -91,7 +91,7 @@ def main():
         json.dump(conf, f, indent=4)
         f.write('\n')
 
-    print(f'✓ {ruta}')
+    print(f'{ruta}')
     print(f'  compilador: {compilador}')
     print(f'  {len(incs)} rutas de include · {len(defs)} defines')
     if core:

@@ -22,7 +22,7 @@ class ColorCalibrator:
     def save_config(self):
         with open(self.config_path, 'w', encoding='utf-8') as f:
             json.dump(self.config, f, indent=4, ensure_ascii=False)
-        print(f"\n✓ Configuración guardada en {self.config_path}")
+        print(f"\nConfiguración guardada en {self.config_path}")
     
     def create_trackbars(self):
         cv2.namedWindow(self.window_name)

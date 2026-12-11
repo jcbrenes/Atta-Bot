@@ -50,6 +50,11 @@ class Arg:
     requerido: bool = True
     opciones: tuple[str, ...] = ()
     ayuda: str = ''
+    # (mín, máx) para los numéricos cuyo valor absurdo el firmware aceptaría
+    # igual. Un DISPERSE|100 o un espaciado de 100mm no dan error: dan robots
+    # chocando. Lo propuso un modelo de lenguaje el 2026-09-23, y es justo el
+    # tipo de valor plausible que un humano también teclea sin pensar.
+    rango: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -62,16 +67,26 @@ class Cmd:
     sub: dict[str, tuple[Arg, ...]] = field(default_factory=dict)
 
 
-def _i(n, req=True, ayuda=''): return Arg(n, 'int', req, (), ayuda)
-def _f(n, req=True, ayuda=''): return Arg(n, 'float', req, (), ayuda)
+def _i(n, req=True, ayuda='', rango=None): return Arg(n, 'int', req, (), ayuda, rango)
+def _f(n, req=True, ayuda='', rango=None): return Arg(n, 'float', req, (), ayuda, rango)
 def _s(n, req=True, ayuda=''): return Arg(n, 'str', req, (), ayuda)
 def _e(n, ops, req=True, ayuda=''): return Arg(n, 'enum', req, tuple(ops), ayuda)
 
 
 NAV_KEYS = ('SEGMENT_DIST', 'ARRIVAL_THRESHOLD', 'PARKING_DIST', 'WHEEL_DIST',
-            'REALIGN', 'GOAL_DEADBAND', 'ARENA', 'YAW_SCALE')
+            'REALIGN', 'GOAL_DEADBAND', 'ARENA', 'FENCE', 'YAW_SCALE')
 
 COLORES = ('rojo', 'verde', 'azul')
+REGLAS_CP = ('dmvd', 'dmmd', 'dc')
+CP_KEYS = ('RANGE', 'LOSS', 'DISS_MEAN', 'EXPL_SAMPLES', 'EXPL_MAX', 'LISTEN')
+# Rectángulo de búsqueda de SEARCH_OBJECT y BASE.BUSCAR, en mm de la arena. Van
+# los cuatro o ninguno: el firmware solo lo toma si llega y1.
+_ZONA = tuple(_f(n, req=False, ayuda='zona de búsqueda, mm')
+              for n in ('x0', 'y0', 'x1', 'y1'))
+# Cuadrantes de la zona de búsqueda, como se ven en la ventana de la cámara (y
+# crece hacia abajo): Q1 arriba a la izquierda, Q2 arriba a la derecha, Q3 abajo
+# a la izquierda, Q4 abajo a la derecha. La Base los traduce a la zona en mm.
+CUADRANTES = ('Q1', 'Q2', 'Q3', 'Q4')
 
 
 # =============================================================================
@@ -85,16 +100,23 @@ SCHEMA: dict[str, Cmd] = {
                   'Avanza una distancia en línea recta.'),
     'TURN':   Cmd('robot', (_i('grados', ayuda='positivo antihorario'),),
                   'Gira en el sitio.'),
-    'WAIT':   Cmd('robot', (_i('ms'),), 'Espera sin moverse.'),
-    'RANDOMW': Cmd('robot', (_i('segmento_mm', req=False),),
-                   'Camina al azar. Sin argumento usa el segmento por defecto.'),
+    # WAIT y RANDOMW: el firmware multiplica por 1000, son SEGUNDOS. Sin argumento
+    # toInt() da 0 y el robot no hace nada; la ayuda decía ms y [segmento_mm].
+    'WAIT':   Cmd('robot', (_i('segundos'),), 'Espera sin moverse.'),
+    'RANDOMW': Cmd('robot', (_i('segundos', rango=(1, 600)),),
+                   'Camina al azar esa cantidad de segundos, evadiendo obstáculos.'),
 
     # --- navegación ---------------------------------------------------------
     'GT':     Cmd('robot', (_f('x'), _f('y'), _f('segmento_mm', req=False)),
-                  'Navega a un punto global evadiendo obstáculos.'),
-    'MEET':   Cmd('robot', (_f('x'), _f('y'), _f('radio', req=False)),
-                  'Va a un punto de encuentro; el radio fuerza la distancia de parada.'),
-    'ABORT_NAV': Cmd('robot', (), 'Cancela la navegación en curso.'),
+                  'Manda UN robot a un punto (x, y): ve a, anda a, lleva al. '
+                  'Navega evadiendo obstáculos.'),
+    # El firmware ignora EN SILENCIO un radio fuera de 150..600 y usa su fórmula.
+    'MEET':   Cmd('robot', (_f('x'), _f('y'), _f('radio', req=False,
+                                               rango=(150, 600))),
+                  'Reúne a VARIOS robots en un PUNTO (x, y): júntense en, '
+                  'encuéntrense en. Forman un anillo sin robot líder; el radio '
+                  'fuerza la distancia de parada.'),
+    'ABORT_NAV': Cmd('robot', (), 'Detiene al robot: cancela la navegación en curso.'),
 
     # --- enjambre -----------------------------------------------------------
     'CONGREGATION': Cmd('robot',
@@ -107,13 +129,36 @@ SCHEMA: dict[str, Cmd] = {
                       _f('eje_grados', req=False)),
                      'Toma su lugar en una figura alrededor del líder.'),
     'DISPERSE': Cmd('robot', (_f('separacion_mm', req=False,
-                                 ayuda='por defecto 600'),),
+                                 ayuda='por defecto 600', rango=(300, 1500)),),
                     'Se aleja hasta que el vecino más cercano esté a esa distancia.'),
     'CANCEL_CONGREGATION': Cmd('robot', (), 'Sale de congregación o formación.'),
 
     # --- percepción ---------------------------------------------------------
-    'SEARCH_OBJECT': Cmd('robot', (_e('color', COLORES),),
-                         'Patrulla buscando un objeto de ese color y avisa al encontrarlo.'),
+    'SEARCH_OBJECT': Cmd('robot', (_e('color', COLORES), *_ZONA),
+                         'UN robot patrulla buscando un objeto de ese color y '
+                         'avisa al encontrarlo. La zona x0,y0-x1,y1 es '
+                         'opcional; sin ella la Base pone la de búsqueda.'),
+    # El firmware rechaza colores repetidos o fuera de COLORES y duraciones
+    # fuera de 10..3600 s; sin segundos son 600. La zona es la cerca virtual.
+    'SAMPLE': Cmd('robot', (_e('colorA', COLORES), _e('colorB', COLORES),
+                            _i('segundos', req=False, rango=(10, 3600))),
+                  'Muestreo en dos urnas: patrulla, lee el color de cada '
+                  'objeto que alcanza, lo cuenta como A, B o ninguno y sigue. '
+                  'Informa cada muestra (SAMPLE) y los totales al final '
+                  '(SAMPLE_END).'),
+    # Decisión colectiva sobre SAMPLE (ver HandleDecide). 'inicial' es colorA,
+    # colorB o azar; el firmware rechaza otro color.
+    'DECIDE': Cmd('robot', (_e('regla', REGLAS_CP), _e('colorA', COLORES),
+                            _e('colorB', COLORES),
+                            _e('inicial', COLORES + ('azar',), req=False),
+                            _i('segundos', req=False, rango=(10, 3600))),
+                  'Muestrea como SAMPLE y decide en grupo entre los dos '
+                  'colores: alterna explorar y difundir su opinión, y la '
+                  'ajusta con la regla (dmvd, dmmd o dc).'),
+    'CP_CONFIG': Cmd('robot', (_e('clave', CP_KEYS, req=False),
+                               _f('valor', req=False)),
+                     'Perillas de DECIDE: RANGE mm (0 = sin límite), LOSS %, '
+                     'DISS_MEAN s, EXPL_SAMPLES, EXPL_MAX s, LISTEN 0/1.'),
     'COLOR_READ': Cmd('robot', (_i('ganancia', req=False, ayuda='1, 4, 16 o 64'),
                                 _i('integracion_ms', req=False, ayuda='3 a 200')),
                       'Devuelve una lectura RGBC cruda para calibrar umbrales. '
@@ -126,6 +171,12 @@ SCHEMA: dict[str, Cmd] = {
                               _i('G', req=False), _i('B', req=False)),
                     'Balance de blancos del sensor de color, propio de cada robot: '
                     'guarda en NVS lo que ESE sensor lee sobre el patrón neutro.'),
+
+    'COLOR_K': Cmd('robot', (_f('k', req=False, ayuda='sin argumentos reporta el '
+                                'vigente', rango=(1.0, 5.0)),
+                             _e('persistencia', ('SAVE',), req=False)),
+                   'Cuánto tiene que destacar un canal normalizado sobre los otros '
+                   'dos para dar el color por bueno. SAVE lo guarda en NVS.'),
 
     # --- calibración y ajustes ----------------------------------------------
     'GETPPR': Cmd('robot', (), 'Reporta los pulsos por revolución vigentes.'),
@@ -170,15 +221,41 @@ SCHEMA: dict[str, Cmd] = {
     }),
 
     # --- comandos de la Base ------------------------------------------------
-    'BASE.STATUS':    Cmd('base', (), 'Resumen de robots conectados y sus poses.'),
+    'BASE.STATUS':    Cmd('base', (), 'Dice dónde están los robots: conectados y sus poses.'),
     'BASE.CALIBRATE': Cmd('base', (_s('robotID'),), 'Rutina de calibración de un robot.'),
-    'BASE.CONGREGATION': Cmd('base', (_s('liderID'), _f('espaciado_mm', req=False)),
+    # Piso de 250mm = MEET_SEP del firmware: 150mm de cuerpo más el error de pose.
+    'BASE.CONGREGATION': Cmd('base', (_s('liderID'), _f('espaciado_mm', req=False,
+                                                        rango=(250, 800))),
                              'Orquesta la congregación: asigna slots a todos.'),
     'BASE.FORMATION': Cmd('base', (_e('figura', ('linea', 'cuna', 'circulo')),
-                                   _s('liderID'), _f('espaciado_mm', req=False)),
+                                   _s('liderID'), _f('espaciado_mm', req=False,
+                                                     rango=(250, 800))),
                           'Orquesta una formación: valida límites y reparte slots.'),
+    'BASE.BUSCAR':    Cmd('base', (_e('color', COLORES),
+                                   _e('luego', ('detener', 'reunir'), req=False,
+                                      ayuda="'reunir' si después todos deben "
+                                            "juntarse en el objeto"),
+                                   _e('cuadrante', CUADRANTES, req=False,
+                                      ayuda='buscar solo en ese cuadrante; la '
+                                            'Base también acepta x0|y0|x1|y1')),
+                          'TODOS los robots buscan un objeto de ese color; el '
+                          'primero que lo encuentra avisa y los demás se '
+                          'detienen. Con luego=reunir, después se juntan todos '
+                          'alrededor del objeto.'),
+    'BASE.DECIDIR':   Cmd('base', (_e('regla', REGLAS_CP), _e('colorA', COLORES),
+                                   _e('colorB', COLORES),
+                                   _f('fraccionA', req=False, rango=(0, 1),
+                                      ayuda='fracción que empieza con colorA, '
+                                            'ej. 0.5; sin ella cada robot sortea'),
+                                   _i('segundos', req=False, rango=(10, 3600))),
+                          'Arranca DECIDE en todos los robots registrados y '
+                          'reparte las opiniones iniciales.'),
     'BASE.OCCLUDE':   Cmd('base', (_f('segundos'),),
                           'Simula pérdida de marcador. Solo con --sim.'),
+    'BASE.AI':        Cmd('base', (_s('frase'),),
+                          'Propone un comando a partir de una orden en lenguaje natural.'),
+    'BASE.AI_OK':     Cmd('base', (), 'Envía el comando que propuso BASE.AI.'),
+    'BASE.AI_NO':     Cmd('base', (), 'Descarta el comando que propuso BASE.AI.'),
     'BASE.HELP':      Cmd('base', (_s('verbo', req=False),), 'Ayuda.'),
 }
 
@@ -194,17 +271,15 @@ def _valor_ok(arg: Arg, crudo: str) -> str | None:
             return (f"'{arg.nombre}' debe ser uno de "
                     f"{'|'.join(arg.opciones)}, no '{crudo}'")
         return None
-    if arg.tipo == 'int':
+    if arg.tipo in ('int', 'float'):
         try:
-            int(crudo)
+            valor = int(crudo) if arg.tipo == 'int' else float(crudo)
         except ValueError:
-            return f"'{arg.nombre}' debe ser entero, no '{crudo}'"
-        return None
-    if arg.tipo == 'float':
-        try:
-            float(crudo)
-        except ValueError:
-            return f"'{arg.nombre}' debe ser numérico, no '{crudo}'"
+            tipo = 'entero' if arg.tipo == 'int' else 'numérico'
+            return f"'{arg.nombre}' debe ser {tipo}, no '{crudo}'"
+        if arg.rango and not arg.rango[0] <= valor <= arg.rango[1]:
+            return (f"'{arg.nombre}' debe estar entre {arg.rango[0]:g} y "
+                    f"{arg.rango[1]:g}, no {crudo}")
         return None
     if arg.tipo == 'ip':
         partes = crudo.split('.')
@@ -313,6 +388,8 @@ def tool_schemas() -> list[dict[str, Any]]:
                 esquema: dict[str, Any] = {'type': _JSON_TIPO[arg.tipo]}
                 if arg.opciones:
                     esquema['enum'] = list(arg.opciones)
+                if arg.rango:
+                    esquema['minimum'], esquema['maximum'] = arg.rango
                 if arg.ayuda:
                     esquema['description'] = arg.ayuda
                 props[arg.nombre] = esquema

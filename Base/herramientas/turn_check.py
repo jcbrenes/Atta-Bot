@@ -108,7 +108,7 @@ def main():
     print(f"Log:   {os.path.basename(path)}")
     print(f"Robot: id={robot}   muestras={len(ang)}   mesetas={len(plats)}")
     if len(plats) < 2:
-        print("⚠ Mesetas insuficientes. Probá --std-thresh/--pos-thresh mayores o --min-len menor.")
+        print("Aviso: Mesetas insuficientes. Probá --std-thresh/--pos-thresh mayores o --min-len menor.")
         return
 
     meds = []

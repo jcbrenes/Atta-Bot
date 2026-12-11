@@ -2,6 +2,11 @@
     "files.associations": {
         "*.ino": "cpp"
     },
+    "[cpp]": {
+        "editor.insertSpaces": false,
+        "editor.tabSize": 2,
+        "editor.detectIndentation": false
+    },
     "python.defaultInterpreterPath": "${workspaceFolder}/Base/.venv/bin/python",
     "explorer.excludeGitIgnore": true,
     "files.exclude": {

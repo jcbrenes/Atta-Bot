@@ -170,6 +170,12 @@ class AttaBotGUI(QMainWindow):
         self._auto.timeout.connect(self._refreshStatus)
         self._auto.start(2000)
 
+        # La propuesta llega desde el hilo del agente, unos segundos después de
+        # Proponer; mirarla seguido alcanza para que Confirmar se encienda a tiempo.
+        self._propuestaTimer = QTimer(self)
+        self._propuestaTimer.timeout.connect(self._actualizarPropuesta)
+        self._propuestaTimer.start(300)
+
     # ── construcción de la interfaz ──────────────────────────────────────────
 
     def _buildUI(self):
@@ -250,6 +256,34 @@ class AttaBotGUI(QMainWindow):
         caja = QVBoxLayout(marco)
         caja.setContentsMargins(10, 8, 10, 10)
         caja.setSpacing(8)
+
+        # La orden en palabras va arriba de todo porque es la entrada de quien no
+        # conoce la gramática. El modelo propone y nada se mueve hasta Confirmar:
+        # los botones se habilitan solos cuando hay una propuesta esperando.
+        orden = QHBoxLayout()
+        orden.setSpacing(8)
+        orden.addWidget(QLabel('Orden:'))
+        self._ordenInput = QLineEdit()
+        self._ordenInput.setPlaceholderText(
+            'Decile al enjambre qué hacer — ej. busquen el objeto rojo y únanse '
+            'todos ahí. Enter propone')
+        self._ordenInput.returnPressed.connect(self._proponer)
+        orden.addWidget(self._ordenInput, stretch=1)
+        proponer = QPushButton('Proponer')
+        proponer.setFixedWidth(90)
+        proponer.clicked.connect(self._proponer)
+        orden.addWidget(proponer)
+        self._confirmarBtn = QPushButton('Confirmar')
+        self._confirmarBtn.setObjectName('primario')
+        self._confirmarBtn.setFixedWidth(90)
+        self._confirmarBtn.clicked.connect(lambda: self._dispatch('BASE', 'AI_OK'))
+        orden.addWidget(self._confirmarBtn)
+        self._descartarBtn = QPushButton('Descartar')
+        self._descartarBtn.setFixedWidth(90)
+        self._descartarBtn.clicked.connect(lambda: self._dispatch('BASE', 'AI_NO'))
+        orden.addWidget(self._descartarBtn)
+        caja.addLayout(orden)
+        self._actualizarPropuesta()
 
         fila = QHBoxLayout()
         fila.setSpacing(8)
@@ -534,10 +568,21 @@ class AttaBotGUI(QMainWindow):
         self._historyIdx = -1
         self._cmdInput.clear()
 
+    def _proponer(self):
+        frase = self._ordenInput.text().strip()
+        if not frase:
+            return
+        self._dispatch('BASE', f'AI|{frase}')
+        self._ordenInput.clear()
+
+    def _actualizarPropuesta(self):
+        hay = bool(self.base.aiPendiente())
+        self._confirmarBtn.setEnabled(hay)
+        self._descartarBtn.setEnabled(hay)
+
     def _quickSend(self, cmd):
         if cmd == '__ORIGIN__':
-            self.base.recalibrateOrigin()
-            self.logSignal.emit('[ORIGIN] Origen recalibrado')
+            self.base.recalibrateOrigin()   # el aviso lo emite la Base
             return
         destino, instruccion = self._separarDestino(cmd)
         self._dispatch(destino, instruccion)

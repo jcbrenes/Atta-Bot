@@ -34,9 +34,15 @@ inter-robot, el tiempo de convergencia (radio R) y el recorrido por robot:
     python analyze_logs.py --congregation --session <run> --layout 3_cajas --plot
     python analyze_logs.py --congregation --all --csv congregacion.csv
     python analyze_logs.py --congregation --radius 400 --hold 3   # ajustar R
+
+Modo percepción colectiva (SAMPLE / DECIDE, desde 2026-11-04): costo por
+muestra, relecturas, matriz de confusión contra los objetos reales, y consenso:
+    python analyze_logs.py --cp --session 05-11_10-00
+    python analyze_logs.py --cp --objeto rojo:1200,800 verde:600,400 --plot
 """
 
 import argparse
+import bisect
 import csv
 import glob
 import itertools
@@ -992,7 +998,7 @@ def run_campaign(a):
     """
     manifest = load_manifest(a.campaign)
     if not manifest:
-        print(f'✗ Manifiesto vacío o ilegible: {a.campaign}')
+        print(f'Error: Manifiesto vacío o ilegible: {a.campaign}')
         return
     available = {tag: (pos, con) for tag, pos, con
                  in find_sessions(os.path.dirname(os.path.abspath(a.campaign)))}
@@ -1078,10 +1084,10 @@ def run_campaign(a):
         series_by_scen.setdefault(sc, []).append(m['series'])
 
     if missing:
-        print(f'⚠ {len(missing)} corrida(s) del manifiesto sin log utilizable: '
+        print(f'Aviso: {len(missing)} corrida(s) del manifiesto sin log utilizable: '
               f'{", ".join(missing[:5])}{" …" if len(missing) > 5 else ""}')
     if not runs:
-        print('✗ Ninguna corrida utilizable.')
+        print('Error: Ninguna corrida utilizable.')
         return
 
     order = sorted({r['scenario'] for r in runs})
@@ -1463,99 +1469,438 @@ def print_ir(tag, events, obstacles):
     print(f'\n  nota: {note}')
 
 
-def load_ekf_pairs(path, max_age_ms=600.0):
-    """
-    {robot_id: [(t, cam_x, cam_y, cam_ang, ekf_x, ekf_y, ekf_ang)]}
+# Velocidad sostenida máxima del robot. El firmware la limita a
+# `maxSpeed = baseSpeed * 5` ≈ 122 mm/s (`AttaBot.ino:117`), y las ventanas de 1 s
+# de los logs del 13-08 dan p99 = 129 mm/s. 130 es esa cota con un pelo de
+# margen: con 200 se colaban como "deriva del EKF" reenganches que exigían 180
+# mm/s, o sea kilómetro y medio por hora de un robot que no llega a la mitad.
+EKF_MAX_SPEED_MMS = 130.0
+# Temblor del ArUco entre cuadros con el robot quieto (scan_logs mide p90 ≈ 16 mm
+# por marker). Se suma al margen para no confundir jitter con salto.
+EKF_JITTER_MM = 30.0
+# Horizonte a ciegas del firmware: `requestTimeout` 1.5 s (utils.h:306) por cada
+# uno de los `blindNavMaxSteps` = 8 pasos (AttaBot.ino).
+BLIND_STEP_S = 1.5
+BLIND_MAX_STEPS = 8
+# Hueco de cámara a partir del cual vale la pena mirar el reenganche.
+EKF_MIN_GAP_S = 0.4
+# Muestras a lazo abierto por debajo de las cuales el veredicto no se pronuncia.
+EKF_MIN_MUESTRAS = 20
+EKF_BUCKETS = ((0.0, 0.1), (0.1, 0.5), (0.5, 1.0), (1.0, 2.0), (2.0, 5.0),
+               (5.0, float('inf')))
+# Desplazamiento de MARCO: robots visibles que tienen que coincidir para creerlo,
+# y cuánto pueden diferir entre sí las flechas antes de que deje de ser un modo
+# común. Ver frame_shifts.
+MARCO_MIN_ROBOTS = 3
+MARCO_SPREAD_MM = 25.0
 
-    Solo filas donde el PositionLog trae las columnas ekf_* (logs viejos no las
-    tienen) y donde la muestra del EKF es fresca: llega a 2Hz mientras el log se
-    escribe por frame, así que una muestra vieja compararía el EKF de hace un
-    segundo contra la cámara de ahora e inflaría el error sin que sea deriva.
+
+def load_ekf_rows(path):
     """
-    pairs = {}
+    {robot_id: [fila, ...]} del PositionLog, en orden de tiempo.
+
+    Cada fila es a la vez una medición de cámara y una **corrección**: la Base
+    escribe la fila en la misma iteración en la que empuja el `POSE` a ese robot
+    (`AttaBot_Base.py:sendPositions`), y sólo lo hace si lo detectó en ese cuadro.
+    De ahí sale todo lo demás: los huecos entre filas son exactamente los tramos
+    en que el EKF corrió a lazo abierto.
+    """
+    rows = {}
     with open(path, newline='') as f:
-        for row in csv.DictReader(f):
-            if not row.get('ekf_x'):
-                continue
+        for r in csv.DictReader(f):
             try:
-                age = float(row['ekf_age_ms'])
-                if age > max_age_ms:
-                    continue
-                pairs.setdefault(row['idrobot'], []).append(
-                    (float(row['time']),
-                     float(row['x']), float(row['y']), float(row['angle']),
-                     float(row['ekf_x']), float(row['ekf_y']),
-                     float(row['ekf_angle'])))
+                fila = {'t': float(r['time']), 'x': float(r['x']),
+                        'y': float(r['y']), 'a': float(r['angle']),
+                        'ex': None, 'ey': None, 'ea': None, 'age': None}
+                if r.get('ekf_x'):
+                    fila.update(ex=float(r['ekf_x']), ey=float(r['ekf_y']),
+                                ea=float(r['ekf_angle']),
+                                age=float(r['ekf_age_ms']) / 1000.0)
             except (ValueError, KeyError, TypeError):
                 continue
-    return pairs
+            rows.setdefault(r['idrobot'], []).append(fila)
+    for rs in rows.values():
+        rs.sort(key=lambda f: f['t'])
+    return rows
 
 
-def print_ekf(tag, pairs):
+def frame_shifts(rows, min_robots=MARCO_MIN_ROBOTS, spread_mm=MARCO_SPREAD_MM):
     """
-    Error del EKF contra el ArUco: cuánto se le puede confiar la navegación.
+    Cuadros donde se movió el MARCO de coordenadas, no los robots.
 
-    El EKF corre como observador pasivo (EKF_NAV apagado), así que esto mide sin
-    arriesgar nada. Lo que importa para decidir es el p95, no el promedio: la
-    navegación falla en el peor caso, no en el típico.
+    Todas las poses se publican relativas al marker de referencia, y la Base lo
+    re-resolvía en cada cuadro desde una sola lectura de solvePnP. La
+    profundidad de un marker de ~38 px es el eje mal condicionado de ese
+    problema, y como (X, Y) = Z·(pixel − centro)/f, su temblor arrastra el origen
+    a lo largo de la recta cámara–marker. El efecto en el log es inconfundible:
+    TODOS los robots visibles se desplazan lo mismo, en la misma dirección, en el
+    mismo cuadro.
+
+    Eso no es error del EKF y no se puede seguir contando como tal: en las 9
+    sesiones reales de agosto hay 547 episodios de ≥40 mm, con la dirección
+    clavada en 27° ± 1.5°, que es el rumbo del marker de referencia visto desde
+    la cámara. La cura está en la Base (`_anchorOrigin`); esta función es para
+    poder releer los logs viejos sin cargarle al filtro lo que hizo el origen.
+
+    El criterio de "no pudieron ser los robots" es el mismo del resto del módulo:
+    un desplazamiento común mayor que el máximo físico en ese Δt. Y se exige que
+    las flechas coincidan entre sí (`spread_mm`), que es lo que separa un marco
+    corrido de una formación avanzando junta.
     """
+    por_t = {}
+    for rid, rs in rows.items():
+        for r in rs:
+            por_t.setdefault(round(r['t'], 3), {})[rid] = (r['x'], r['y'])
+    ts = sorted(por_t)
+    out = []
+    for i in range(1, len(ts)):
+        t0, t1 = ts[i - 1], ts[i]
+        dt = t1 - t0
+        if not 0 < dt <= 1.0:
+            continue
+        comun = set(por_t[t0]) & set(por_t[t1])
+        if len(comun) < min_robots:
+            continue
+        d = [(por_t[t1][r][0] - por_t[t0][r][0],
+              por_t[t1][r][1] - por_t[t0][r][1]) for r in comun]
+        mx = sorted(v[0] for v in d)[len(d) // 2]
+        my = sorted(v[1] for v in d)[len(d) // 2]
+        disp = max(math.hypot(vx - mx, vy - my) for vx, vy in d)
+        mag = math.hypot(mx, my)
+        if disp > spread_mm or mag <= EKF_MAX_SPEED_MMS * dt + EKF_JITTER_MM:
+            continue
+        out.append({'ta': t0, 'tb': t1, 'dt': dt, 'dx': mx, 'dy': my,
+                    'mag': mag, 'dir': math.degrees(math.atan2(my, mx)) % 180.0,
+                    'n': len(comun)})
+    return out
+
+
+def ekf_gaps(rows, min_gap=EKF_MIN_GAP_S, shifts=None):
+    """
+    Un registro por hueco de cámara: cuánto duró, cuánto se movió la pose de
+    cámara a través del hueco, y dónde creía estar el EKF al reenganchar.
+
+    Distingue dos fallas que el error crudo mezcla:
+
+    - **salto de cámara**: la pose saltó más de lo que el robot pudo recorrer en
+      ese tiempo → el marcador se leyó mal. El "error del EKF" de ese reenganche
+      es en realidad el error de la cámara, y el filtro tenía razón.
+    - **deriva del EKF**: la cámara se movió poco pero el filtro se fue.
+    """
+    if shifts is None:
+        shifts = frame_shifts(rows)
+    out = []
+    for rid, rs in rows.items():
+        for i in range(1, len(rs)):
+            dur = rs[i]['t'] - rs[i - 1]['t']
+            if dur < min_gap:
+                continue
+            salto = math.hypot(rs[i]['x'] - rs[i - 1]['x'],
+                               rs[i]['y'] - rs[i - 1]['y'])
+            posible = EKF_MAX_SPEED_MMS * dur + EKF_JITTER_MM
+            g = {'rid': rid, 'ta': rs[i - 1]['t'], 'tb': rs[i]['t'], 'dur': dur,
+                 'salto': salto, 'posible': posible, 'camara': salto > posible,
+                 'err': None, 'aerr': None}
+            # El marco se corrió mientras este robot estaba ciego: la pose de
+            # cámara del reenganche está en otro sistema que la del EKF.
+            g['marco'] = any(g['ta'] < sh['tb'] <= g['tb'] for sh in shifts)
+            # Muestra del EKF tomada DENTRO del hueco: lazo abierto puro. Se
+            # compara contra la pose de cámara del reenganche, que es la primera
+            # verdad disponible después de la ceguera.
+            for r in rs[i:i + 4]:
+                if r['ex'] is None or not (g['ta'] < r['t'] - r['age'] <= g['tb']):
+                    continue
+                g['err'] = math.hypot(r['ex'] - rs[i]['x'], r['ey'] - rs[i]['y'])
+                g['aerr'] = abs((r['ea'] - rs[i]['a'] + 180.0) % 360.0 - 180.0)
+                break
+            out.append(g)
+    return out
+
+
+def ekf_compare_floor(rows, max_stale_s=0.3):
+    """
+    Cuánto se movió el robot, según la cámara, en la ventana de comparación.
+
+    El error de la tabla de deriva se mide contra la pose de cámara de la fila,
+    que es `ekf_age_ms` más nueva que la muestra del EKF. Ese desfase mete
+    movimiento real dentro del "error", y conviene medirlo en vez de suponerlo:
+    debajo de este piso los números no significan nada.
+    """
+    desp = []
+    for rs in rows.values():
+        ts = [r['t'] for r in rs]
+        for i, r in enumerate(rs):
+            if r['ex'] is None or r['age'] > max_stale_s:
+                continue
+            t0 = r['t'] - r['age']
+            j = bisect.bisect_left(ts, t0)
+            # Sólo cuando la cámara cubre la ventana entera: dentro de un hueco
+            # no hay con qué medir, y ése es justo el caso interesante.
+            if j >= i or r['t'] - ts[j] > r['age'] + 0.05:
+                continue
+            desp.append(math.hypot(r['x'] - rs[j]['x'], r['y'] - rs[j]['y']))
+    return desp
+
+
+def ekf_drift(rows, gaps, max_stale_s=0.3):
+    """
+    [(Δt_sin_corregir, error_mm, error_ang, no_es_del_filtro)] por muestra.
+
+    `Δt` es el tiempo que el EKF llevaba sin corrección **cuando se tomó la
+    muestra**, no cuando se escribió la fila: la telemetría llega a 2 Hz y la
+    fila se escribe por cuadro, así que hay que restarle `ekf_age_ms`.
+
+    `max_stale_s` acota la otra mitad del problema: el error se mide contra la
+    cámara de la fila, que es `age` más nueva que la muestra. El robot se movió
+    en ese rato, y ese movimiento entra como piso de comparación.
+
+    La última bandera marca las muestras donde el que se equivocó fue el ArUco:
+    la cámara saltó en ese reenganche, así que el error no es del filtro.
+
+    Los corrimientos de MARCO (ver `frame_shifts`) se REPORTAN pero no se tocan
+    acá, y vale la pena decir por qué, porque las dos correcciones obvias se
+    probaron y las dos empeoran el número:
+
+    - **excluir** las muestras cuya ventana contiene un corrimiento se lleva 14
+      de las 49 muestras a ≥1.5 s del 13-08, y el p95 sube de 133 a 154 mm: el
+      criterio no tiene relación con el tamaño del error, así que sólo adelgaza
+      la estadística donde ya escaseaba;
+    - **descontar** el corrimiento acumulado tampoco sirve, porque no se puede
+      reconstruir desde el log. `frame_shifts` sólo ve los pasos que superan la
+      cota física; los regresos ocurren en pasos chicos que no se detectan, así
+      que la suma deriva. Comprobado con el marker fijo del 13-08: el neto
+      acumulado debería volver a ~0 y llega a 612 mm en la sesión de 853 s.
+
+    La corrección de verdad va en la Base — que sí tiene la lectura del marker de
+    referencia y puede anclarla (`_anchorOrigin`) — y aplica a los logs nuevos.
+    En los viejos, el corrimiento está adentro de estos números y la tabla 4 dice
+    cuánto pesa.
+    """
+    malos = [(g['ta'], g['tb'], g['rid']) for g in gaps if g['camara']]
+    out = []
+    for rid, rs in rows.items():
+        fixes = [r['t'] for r in rs]
+        for r in rs:
+            if r['ex'] is None or r['age'] > max_stale_s:
+                continue
+            t_ekf = r['t'] - r['age']
+            k = bisect.bisect_right(fixes, t_ekf) - 1
+            if k < 0:
+                continue
+            err = math.hypot(r['ex'] - r['x'], r['ey'] - r['y'])
+            aerr = abs((r['ea'] - r['a'] + 180.0) % 360.0 - 180.0)
+            salto = any(ta < t_ekf <= tb and rr == rid for ta, tb, rr in malos)
+            out.append((t_ekf - fixes[k], err, aerr, salto))
+    return out
+
+
+def _p95(vals):
+    vals = sorted(vals)
+    return vals[min(len(vals) - 1, int(len(vals) * 0.95))] if vals else 0.0
+
+
+def load_blind_nav(path):
+    """{robot_id: [(t, paso, sigma_mm)]} de los BLIND_NAV del ConsoleLog."""
+    ev = {}
+    if not path:
+        return ev
+    try:
+        with open(path, newline='') as f:
+            for r in csv.DictReader(f):
+                if not r['message'].startswith('BLIND_NAV|'):
+                    continue
+                p = r['message'].split('|')
+                try:
+                    ev.setdefault(r['idrobot'], []).append(
+                        (float(r['time']), int(p[1]), float(p[6])))
+                except (IndexError, ValueError):
+                    continue
+    except OSError:
+        pass
+    return ev
+
+
+def print_ekf_drift_table(drift, max_stale_s, floor=()):
+    """La tabla que reemplaza al p95: error por tiempo sin corrección."""
+    print('\n[2] Deriva a lazo abierto — error según el tiempo SIN corrección')
+    hdr = (f'{"Δt sin corregir":>16} {"n":>6} {"med mm":>8} {"p95 mm":>8} '
+           f'{"máx mm":>8} {"p95 áng":>8}')
+    print(hdr)
+    print('-' * len(hdr))
+    for lo, hi in EKF_BUCKETS:
+        v = [(e, a) for d, e, a, salto in drift if lo <= d < hi and not salto]
+        if not v:
+            continue
+        e = [x for x, _ in v]
+        a = [x for _, x in v]
+        lbl = f'{lo:g}-{hi:g}s' if hi != float('inf') else f'>{lo:g}s'
+        print(f'{lbl:>16} {len(v):>6} {_median(e):>8.0f} {_p95(e):>8.0f} '
+              f'{max(e):>8.0f} {_p95(a):>7.1f}°')
+    print(f'    El error se mide contra la cámara de la fila, hasta {max_stale_s*1000:.0f} ms más '
+          'nueva que la')
+    if floor:
+        print(f'    muestra del EKF. Lo que el robot se movió en esa ventana —mediana '
+              f'{_median(floor):.0f} mm, p95 {_p95(floor):.0f} mm— entra')
+        print('    como piso: debajo de eso los números son movimiento, no error.')
+    else:
+        print('    muestra del EKF, así que parte del "error" es movimiento del robot.')
+    print('    Se excluyen las muestras donde saltó la cámara (tabla 3): ahí el que se')
+    print('    equivoca es el ArUco, no el filtro. Lo que se corrió el marco (tabla 4)')
+    print('    sigue adentro de estos números — no se puede descontar desde el log.')
+
+
+def print_marco(shifts, gaps_marco=()):
+    """Tabla 4: cuadros donde se corrió el origen, no los robots."""
+    print('\n[4] Marco de coordenadas — cuadros donde se movieron TODOS a la vez')
+    if not shifts:
+        print('    (ninguno: hacen falta ≥%d robots visibles en cuadros seguidos)'
+              % MARCO_MIN_ROBOTS)
+        return
+    mags = [sh['mag'] for sh in shifts]
+    dirs = sorted(sh['dir'] for sh in shifts)
+    print(f'    {len(shifts)} episodios · mediana {_median(mags):.0f} mm · '
+          f'máx {max(mags):.0f} mm · dirección mediana {dirs[len(dirs)//2]:.0f}° '
+          f'(mod 180)')
+    if gaps_marco:
+        print(f'    {len(gaps_marco)} reenganches de la tabla 3 caen sobre uno: ahí el '
+              '"error del EKF" es el del origen')
+    print('    Una dirección repetida es la firma del temblor de profundidad del marker de')
+    print('    referencia: (X,Y)=Z·(pixel−centro)/f, así que el error de Z arrastra el')
+    print('    origen por la recta cámara–marker y con él a todos los robots. La Base lo')
+    print('    ancla desde 2026-08-17 (_anchorOrigin); en logs anteriores esto está adentro')
+    print('    de los números del filtro y no se puede sacar (ver ekf_drift).')
+
+
+def print_ekf_verdict(drift, ambito):
+    """El veredicto sale del horizonte que EKF_NAV tiene que aguantar de verdad.
+
+    No del error instantáneo: cada paso a ciegas dura `requestTimeout` = 1.5 s
+    (`utils.h:306`), y el firmware admite hasta 8 seguidos.
+    """
+    largos = [e for d, e, _a, salto in drift if d >= BLIND_STEP_S and not salto]
+    print(f'\nCriterio: para navegar con EKF_NAV, la deriva tras {BLIND_STEP_S:g}s sin cámara '
+          '—un solo paso ciego—')
+    print('          tiene que quedar bajo arrivalThreshold (50 mm); el horizonte completo '
+          f'son {BLIND_STEP_S*BLIND_MAX_STEPS:.0f}s.')
+    if not largos:
+        print(f'→ Sin huecos de cámara suficientemente largos en {ambito}: no alcanza para decidir.')
+        return
+    p95 = _p95(largos)
+    print(f'→ deriva a ≥{BLIND_STEP_S:g}s ({ambito}): mediana {_median(largos):.0f} mm · '
+          f'p95 {p95:.0f} mm · máx {max(largos):.0f} mm  (n={len(largos)})')
+    # Una corrida suele dejar unas pocas muestras a ese horizonte, y con esa n un
+    # p95 es el segundo peor dato: alcanza un reenganche bueno para declarar apto
+    # algo que el conjunto desmiente. Juntar corridas (--session con prefijo, o
+    # --all) es lo que da un número que se sostiene.
+    if len(largos) < EKF_MIN_MUESTRAS:
+        print(f'  n < {EKF_MIN_MUESTRAS}: muy pocas muestras para decidir — sumar corridas '
+              'antes de concluir nada.')
+        return
+    if p95 <= 50:
+        print('  apto para EKF_NAV|1.')
+    elif p95 <= 150:
+        print('  sirve para puentear oclusiones cortas, no para navegar todo el tiempo.')
+    else:
+        print('  NO confiarle la navegación: en un solo paso ciego ya se pasa del umbral '
+              'de llegada.')
+
+
+def print_ekf(tag, rows, con_path=None, max_stale_s=0.3, show_mm=150.0):
+    """
+    Tres medidas distintas, porque el número que se venía mirando no era deriva.
+
+    Con `POSE` a 20 Hz el ArUco ancla al filtro en cada cuadro, así que el error
+    instantáneo mide cuánto se aparta el EKF de la señal que se le inyecta —
+    casi tautológico. Lo que decide si `EKF_NAV` es viable es la deriva **sin**
+    corrección, que es la situación para la que existe: la cámara perdió el
+    marcador y el robot navega con lo que él cree.
+    """
+    shifts = frame_shifts(rows)
+    gaps = ekf_gaps(rows, shifts=shifts)
+    drift = ekf_drift(rows, gaps, max_stale_s)
+    blind = load_blind_nav(con_path)
+    if not drift:
+        return False
+
     print(f'\n=== EKF vs ArUco — {tag} ===')
-    print('El EKF es pasivo (EKF_NAV apagado): esto mide su deriva sin que controle.')
-    hdr = (f'{"robot":>6} {"n":>5} {"med mm":>8} {"p95 mm":>8} {"máx mm":>8} '
+
+    print('\n[1] Error con la corrección viva — NO es deriva')
+    hdr = (f'{"robot":>6} {"n":>6} {"med mm":>8} {"p95 mm":>8} {"máx mm":>8} '
            f'{"p95 áng":>8}')
     print(hdr)
     print('-' * len(hdr))
-
-    todos = []
-    for rid in sorted(pairs, key=lambda r: (len(r), r)):
-        rows = pairs[rid]
-        errs, aerrs = [], []
-        for _t, cx, cy, ca, ex, ey, ea in rows:
-            errs.append(math.hypot(ex - cx, ey - cy))
-            d = abs((ea - ca + 180.0) % 360.0 - 180.0)
-            aerrs.append(d)
+    for rid in sorted(rows, key=lambda r: (len(r), r)):
+        errs = [(math.hypot(r['ex'] - r['x'], r['ey'] - r['y']),
+                 abs((r['ea'] - r['a'] + 180.0) % 360.0 - 180.0))
+                for r in rows[rid] if r['ex'] is not None
+                and r['age'] <= max_stale_s]
         if not errs:
             continue
-        errs.sort(); aerrs.sort()
-        p95 = errs[min(len(errs) - 1, int(len(errs) * 0.95))]
-        a95 = aerrs[min(len(aerrs) - 1, int(len(aerrs) * 0.95))]
-        todos += errs
-        print(f'{rid:>6} {len(errs):>5} {_median(errs):>8.0f} {p95:>8.0f} '
-              f'{errs[-1]:>8.0f} {a95:>7.1f}°')
+        e = [v for v, _ in errs]
+        a = [v for _, v in errs]
+        print(f'{"Atta_" + rid:>6} {len(e):>6} {_median(e):>8.0f} {_p95(e):>8.0f} '
+              f'{max(e):>8.0f} {_p95(a):>7.1f}°')
+    print('    El ArUco corrige a 20 Hz, así que esto mide cuánto se aparta el')
+    print('    filtro de la señal que se le está metiendo. Sirve para ver si el')
+    print('    EKF está vivo y bien alineado; no para decidir EKF_NAV.')
 
-    if not todos:
-        print('\nSin filas comparables. ¿La corrida es anterior al logueo del EKF, '
-              'o los robots nunca llegaron a inicializarlo (necesita ArUco al menos '
-              'una vez)?')
-        return
+    floor = ekf_compare_floor(rows, max_stale_s)
+    print_ekf_drift_table(drift, max_stale_s, floor)
 
-    todos.sort()
-    p95 = todos[min(len(todos) - 1, int(len(todos) * 0.95))]
-    print(f'\nGlobal: mediana {_median(todos):.0f}mm · p95 {p95:.0f}mm · '
-          f'máx {todos[-1]:.0f}mm  (n={len(todos)})')
-    # El umbral de decisión es el criterio de llegada de la nav: si el EKF se
-    # equivoca más que eso, navegar con él haría fallar la llegada.
-    print('Criterio: el p95 tiene que quedar bajo arrivalThreshold (50mm) para '
-          'confiarle la navegación;')
-    print('          hasta ~150mm sirve solo para puentear oclusiones cortas.')
-    if p95 <= 50:
-        print(f'→ p95 {p95:.0f}mm: apto para EKF_NAV|1.')
-    elif p95 <= 150:
-        print(f'→ p95 {p95:.0f}mm: sirve de respaldo ante oclusión, no para navegar todo el tiempo.')
-    else:
-        print(f'→ p95 {p95:.0f}mm: NO confiarle la navegación todavía — revisar '
-              'calibración de PPR/yaw_scale antes que el EKF.')
+    print(f'\n[3] Reenganches — huecos de cámara ≥{EKF_MIN_GAP_S:g}s')
+    hdr = (f'{"robot":>6} {"hueco s":>8} {"err mm":>7} {"áng":>6} '
+           f'{"salto cám":>10} {"máx físico":>11} {"σ EKF":>6} {"veredicto":>16}')
+    print(hdr)
+    print('-' * len(hdr))
+    n_cam = n_ekf = mostrados = 0
+    for g in sorted(gaps, key=lambda g: -(g['err'] or 0)):
+        if g['camara']:
+            n_cam += 1
+        elif (g['err'] or 0) >= show_mm:
+            n_ekf += 1
+        bn = [b for b in blind.get(g['rid'], []) if g['ta'] <= b[0] <= g['tb'] + 0.5]
+        if not (g['camara'] or (g['err'] or 0) >= show_mm or bn):
+            continue
+        sig = f'{bn[-1][2]:.0f}' if bn else '—'
+        ver = ('salto de cámara' if g['camara']
+               else 'marco corrido' if g['marco'] else 'deriva del EKF')
+        mostrados += 1
+        print(f'{"Atta_" + g["rid"]:>6} {g["dur"]:>8.2f} '
+              f'{(g["err"] if g["err"] is not None else float("nan")):>7.0f} '
+              f'{(g["aerr"] if g["aerr"] is not None else float("nan")):>5.1f}° '
+              f'{g["salto"]:>10.0f} {g["posible"]:>11.0f} {sig:>6} {ver:>16}')
+    if not mostrados:
+        print(f'    (ninguno con deriva ≥{show_mm:.0f} mm ni BLIND_NAV)')
+    print(f'    {len(gaps)} huecos · {n_cam} con salto de cámara imposible '
+          f'(el marcador se leyó mal, no el filtro)')
+    if blind:
+        sigmas = [b[2] for v in blind.values() for b in v]
+        print(f'    {sum(len(v) for v in blind.values())} BLIND_NAV: σ del filtro '
+              f'entre {min(sigmas):.0f} y {max(sigmas):.0f} mm')
+
+    print_marco(shifts, [g for g in gaps if g['marco']])
+    print_ekf_verdict(drift, 'esta corrida')
+    return drift, floor
 
 
 def run_ekf(sessions, a):
-    visto = False
-    for tag, pos, _con in sessions:
-        pairs = load_ekf_pairs(pos)
-        if not pairs:
-            continue
-        visto = True
-        print_ekf(tag, pairs)
-    if not visto:
+    stale = a.stale_ms / 1000.0
+    todo, piso, n = [], [], 0
+    for tag, pos, con in sessions:
+        salida = print_ekf(tag, load_ekf_rows(pos), con, max_stale_s=stale)
+        if salida:
+            drift, floor = salida
+            todo += drift
+            piso += floor
+            n += 1
+    # Los huecos de cámara largos son pocos por corrida (unidades), así que el
+    # veredicto por sesión se apoya en muestras contadas con la mano. Juntando
+    # las corridas el número deja de depender de un solo reenganche malo.
+    if n > 1:
+        print(f'\n\n########## TOTAL — {n} corridas ##########')
+        print_ekf_drift_table(todo, stale, piso)
+        print_ekf_verdict(todo, f'{n} corridas')
+    if not todo:
         print('Ningún PositionLog trae columnas ekf_*. Se agregaron el 2026-07-29: '
               'las corridas anteriores no las tienen.')
 
@@ -1620,7 +1965,7 @@ def run_vis(sessions, a):
         if not vis:
             print(f'\n{tag}: sin datos de posición')
             continue
-        ekf = load_ekf_pairs(pos) if con else {}
+        ekf = load_ekf_rows(pos) if con else {}
         peor = min(v['vis_pct'] for v in vis.values())
         veredicto = ('OK' if peor >= 85 else
                      'ACEPTABLE' if peor >= 75 else
@@ -1630,12 +1975,325 @@ def run_vis(sessions, a):
               f'{"err EKF":>10}')
         for rid in sorted(vis, key=lambda r: int(r)):
             v = vis[rid]
-            errs = [math.dist((cx, cy), (ex, ey))
-                    for _t, cx, cy, _ca, ex, ey, _ea in ekf.get(rid, [])]
+            # Con la cámara viva el ArUco corrige a 20 Hz, así que esta mediana
+            # dice "el filtro sigue a la cámara", no cuánto derivaría sin ella:
+            # para eso está --ekf, que separa por tiempo sin corrección.
+            errs = [math.hypot(r['ex'] - r['x'], r['ey'] - r['y'])
+                    for r in ekf.get(rid, [])
+                    if r['ex'] is not None and r['age'] <= 0.6]
             err = f'{_median(errs):.0f}mm' if len(errs) >= 20 else '—'
-            marca = '  ⚠' if v['vis_pct'] < 85 else ''
+            marca = '  (!)' if v['vis_pct'] < 85 else ''
             print(f'  Atta_{rid:<2}{v["vis_pct"]:>8.0f}%{v["gaps"]:>8}'
                   f'{v["gap_max_s"]:>11.1f}s{err:>10}{marca}')
+
+
+# ── Percepción colectiva: SAMPLE y DECIDE ────────────────────────────────────
+# El firmware informa cada muestra y cada cambio de fase a la Base, y la Base lo
+# deja en el ConsoleLog junto con los comandos que mandó (filas CMD|...):
+#   SAMPLE|id|x|y|clase|R|G|B|C|nA|nB|ninguno|agotadas
+#   SAMPLE_END|id|colorA|nA|colorB|nB|ninguno|agotadas|motivo
+#   DECISION|id|fase|opinion|calidad|oidos|ronda|cambios
+# (x, y) de SAMPLE es el punto 100 mm frente al robot, donde debería estar el
+# objeto leído. Con --objeto la posición puntúa cada muestra contra la verdad.
+
+# Dos muestras de un mismo robot a menos de esto son el mismo objeto releído.
+CP_DEDUP_MM = 150.0
+# Una muestra se asigna al objeto real más cercano si está a menos de esto
+# (100 mm de proyección + error de pose + radio del objeto).
+CP_MATCH_MM = 250.0
+CP_RULES = ('dmvd', 'dmmd', 'dc')
+
+
+def load_cp(path):
+    """Eventos de muestreo y decisión de un ConsoleLog.
+
+    Retorna {'samples', 'ends', 'decisions', 'starts'}: listas de dicts por
+    evento. 'starts' son los SAMPLE/DECIDE que mandó la Base (t, robot o -1,
+    argumentos). Las filas que no parsean se saltan.
+    """
+    out = {'samples': [], 'ends': [], 'decisions': [], 'starts': []}
+    for t, rid, msg in load_console(path):
+        p = msg.split('|')
+        try:
+            if p[0] == 'SAMPLE' and len(p) >= 13:
+                out['samples'].append({
+                    't': t, 'robot': p[1], 'x': float(p[2]), 'y': float(p[3]),
+                    'clase': p[4], 'rgbc': tuple(int(v) for v in p[5:9])})
+            elif p[0] == 'SAMPLE_END' and len(p) >= 9:
+                out['ends'].append({
+                    't': t, 'robot': p[1], 'A': p[2], 'nA': int(p[3]),
+                    'B': p[4], 'nB': int(p[5]), 'ninguno': int(p[6]),
+                    'agotadas': int(p[7]), 'motivo': p[8]})
+            elif p[0] == 'DECISION' and len(p) >= 8:
+                out['decisions'].append({
+                    't': t, 'robot': p[1], 'fase': p[2], 'op': p[3],
+                    'q': float(p[4]), 'oidos': int(p[5]), 'ronda': int(p[6]),
+                    'cambios': int(p[7])})
+            elif p[0] == 'CMD' and len(p) >= 2 and p[1] in ('SAMPLE', 'DECIDE'):
+                out['starts'].append({'t': t, 'robot': rid, 'args': p[1:]})
+        except ValueError:
+            continue
+    return out
+
+
+def parse_objects(specs):
+    """['rojo:1200,800', ...] → [('rojo', 1200.0, 800.0), ...]; None si alguno no
+    parsea."""
+    objs = []
+    for spec in specs or []:
+        try:
+            color, xy = spec.split(':')
+            x, y = xy.split(',')
+            objs.append((color.lower(), float(x), float(y)))
+        except ValueError:
+            print(f'--objeto inválido: "{spec}" (esperado color:x,y en mm)')
+            return None
+    return objs
+
+
+def cp_sampling(ev, objects):
+    """Métricas de muestreo por robot.
+
+    El costo de una muestra es el tiempo activo dividido por las muestras
+    clasificadas (rojo/verde/azul): eso es lo que paga el enjambre por cada dato
+    que entra a la decisión. Las agotadas y las 'ninguno' también cuestan tiempo y
+    se cuentan aparte.
+    """
+    por_robot = {}
+    for s in ev['samples']:
+        por_robot.setdefault(s['robot'], []).append(s)
+    fines = {e['robot']: e['t'] for e in ev['ends']}
+    arranque = min((st['t'] for st in ev['starts']), default=None)
+
+    out = {}
+    for rid, ss in por_robot.items():
+        ss.sort(key=lambda s: s['t'])
+        t0 = arranque if arranque is not None else ss[0]['t']
+        t1 = fines.get(rid, ss[-1]['t'])
+        leidas = [s for s in ss if s['clase'] != 'agotada']
+        clasif = [s for s in leidas if s['clase'] != 'ninguno']
+        repetidas = 0
+        for i, s in enumerate(leidas):
+            if any(math.dist((s['x'], s['y']), (o['x'], o['y'])) < CP_DEDUP_MM
+                   for o in leidas[:i]):
+                repetidas += 1
+        conf, sin_objeto, vistos = {}, 0, set()
+        if objects:
+            for s in leidas:
+                d, k = min((math.dist((s['x'], s['y']), (ox, oy)), k)
+                           for k, (_c, ox, oy) in enumerate(objects))
+                if d > CP_MATCH_MM:
+                    sin_objeto += 1
+                    continue
+                vistos.add(k)
+                clave = (objects[k][0], s['clase'])
+                conf[clave] = conf.get(clave, 0) + 1
+        clases = {}
+        for s in ss:
+            clases[s['clase']] = clases.get(s['clase'], 0) + 1
+        out[rid] = {
+            'activo_s': t1 - t0, 'clases': clases, 'intentos': len(ss),
+            'clasificadas': len(clasif), 'repetidas': repetidas,
+            's_por_muestra': (t1 - t0) / len(clasif) if clasif else None,
+            'conf': conf, 'sin_objeto': sin_objeto, 'objetos_vistos': len(vistos),
+        }
+    return out
+
+
+def cp_decision(ev):
+    """Trayectoria de opiniones y consenso de un DECIDE.
+
+    Cada fila DECISION trae la opinión vigente del robot, así que la opinión de
+    cada uno es una función escalón del tiempo. El consenso es el primer instante
+    desde el cual todos los robots tienen la misma opinión hasta el final (el
+    primer 'fin', o el último evento si nadie terminó). Se mide desde la primera
+    exploración.
+    """
+    ds = sorted(ev['decisions'], key=lambda d: d['t'])
+    if not ds:
+        return None
+    robots = sorted({d['robot'] for d in ds}, key=lambda r: int(r))
+    t0 = ds[0]['t']
+    fines = [d['t'] for d in ds if d['fase'] == 'fin']
+    t_fin = min(fines) if fines else ds[-1]['t']
+
+    regla, A, B = None, None, None
+    for st in ev['starts']:
+        if st['args'][0] == 'DECIDE' and len(st['args']) >= 4:
+            regla, A, B = st['args'][1], st['args'][2], st['args'][3]
+            break
+    if A is None:
+        A = ds[0]['op']
+
+    actual, serie = {}, []
+    for d in ds:
+        if d['t'] > t_fin:
+            break
+        actual[d['robot']] = d['op']
+        if len(actual) == len(robots):
+            nA = sum(1 for o in actual.values() if o == A)
+            serie.append((d['t'] - t0, nA / len(robots), set(actual.values())))
+
+    t_cons, op_cons = None, None
+    for i in range(len(serie)):
+        if all(len(s[2]) == 1 for s in serie[i:]) and serie[i][2] == serie[-1][2]:
+            t_cons, op_cons = serie[i][0], next(iter(serie[i][2]))
+            break
+
+    decide = [d for d in ds if d['fase'] == 'decide']
+    final = {}
+    for d in ds:
+        if d['t'] <= t_fin or d['fase'] == 'fin':
+            final[d['robot']] = d['op']
+    return {
+        'regla': regla, 'A': A, 'B': B, 'robots': robots,
+        'duracion_s': t_fin - t0, 'serie': [(t, f) for t, f, _ in serie],
+        't_consenso_s': t_cons, 'op_consenso': op_cons,
+        'decisiones': len(decide),
+        'oidos_media': (sum(d['oidos'] for d in decide) / len(decide)
+                        if decide else None),
+        'sin_vecinos_pct': (100.0 * sum(1 for d in decide if d['oidos'] == 0)
+                            / len(decide) if decide else None),
+        'cambios': sum(max(d['cambios'] for d in ds if d['robot'] == r)
+                       for r in robots),
+        'final': final,
+        'sin_muestras': sum(1 for d in ds if d['fase'] == 'sin_muestras'),
+    }
+
+
+def print_cp(tag, samp, dec, objects):
+    print(f'\n=== {tag} ===')
+    if samp:
+        print('Muestreo por robot')
+        print(f'{"robot":>7}{"activo":>9}{"intentos":>10}{"clasif":>8}'
+              f'{"s/muestra":>11}{"ninguno":>9}{"agotadas":>10}{"repetidas":>11}')
+        for rid in sorted(samp, key=lambda r: int(r)):
+            m = samp[rid]
+            spm = f'{m["s_por_muestra"]:.0f}s' if m['s_por_muestra'] else '—'
+            print(f'  Atta_{rid:<2}{m["activo_s"]:>8.0f}s{m["intentos"]:>10}'
+                  f'{m["clasificadas"]:>8}{spm:>11}'
+                  f'{m["clases"].get("ninguno", 0):>9}'
+                  f'{m["clases"].get("agotada", 0):>10}{m["repetidas"]:>11}')
+        if objects:
+            verdad = sorted({c for c, _, _ in objects})
+            print(f'\nMatriz de confusión (filas = color real, columnas = leído); '
+                  f'{len(objects)} objetos')
+            for rid in sorted(samp, key=lambda r: int(r)):
+                m = samp[rid]
+                leidos = sorted({k[1] for k in m['conf']} | set(verdad))
+                print(f'  Atta_{rid}: objetos distintos leídos {m["objetos_vistos"]}, '
+                      f'lecturas lejos de todo objeto {m["sin_objeto"]}')
+                print('    ' + f'{"real":>8}' + ''.join(f'{c:>9}' for c in leidos))
+                for real in verdad:
+                    print('    ' + f'{real:>8}' + ''.join(
+                        f'{m["conf"].get((real, c), 0):>9}' for c in leidos))
+    if dec:
+        print(f'\nDecisión: {(dec["regla"] or "?").upper()} {dec["A"]} contra '
+              f'{dec["B"] or "?"}, {len(dec["robots"])} robots, '
+              f'{dec["duracion_s"]:.0f} s')
+        if dec['t_consenso_s'] is not None:
+            print(f'  Consenso en {dec["op_consenso"]} a los '
+                  f'{dec["t_consenso_s"]:.0f} s')
+        else:
+            print('  Sin consenso sostenido hasta el final')
+        if objects:
+            cuenta = {}
+            for c, _, _ in objects:
+                cuenta[c] = cuenta.get(c, 0) + 1
+            mayor = max(cuenta, key=cuenta.get)
+            if dec['op_consenso']:
+                ok = 'CORRECTO' if dec['op_consenso'] == mayor else 'INCORRECTO'
+                print(f'  Mayoría real: {mayor} ({cuenta}) → {ok}')
+        om = dec['oidos_media']
+        if om is None:
+            print('  Sin decisiones', end='')
+        else:
+            print(f'  {dec["decisiones"]} decisiones, vecinos oídos por decisión '
+                  f'{om:.1f}', end='')
+        if dec['sin_vecinos_pct'] is not None:
+            print(f', {dec["sin_vecinos_pct"]:.0f}% sin ningún vecino', end='')
+        print(f', {dec["cambios"]} cambios de opinión, '
+              f'{dec["sin_muestras"]} exploraciones sin muestras')
+        if dec['sin_vecinos_pct'] is not None and dec['sin_vecinos_pct'] > 50:
+            print('  (!) La mayoría de las decisiones no oyó a nadie: las difusiones '
+                  'no se cruzan. Probar CP_CONFIG|LISTEN|1 o subir DISS_MEAN.')
+        print('  Opinión final: ' + ', '.join(
+            f'Atta_{r}={dec["final"].get(r, "?")}' for r in dec['robots']))
+
+
+def plot_cp(tag, dec, out_path):
+    """Fracción de robots con la opinión A en el tiempo. Requiere matplotlib."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    ts = [t for t, _ in dec['serie']]
+    fs = [f for _, f in dec['serie']]
+    fig, ax = plt.subplots(figsize=(8, 3.5))
+    ax.step(ts, fs, where='post', color='#444444')
+    if dec['t_consenso_s'] is not None:
+        ax.axvline(dec['t_consenso_s'], color='#999999', ls='--', lw=1)
+    ax.set_ylim(-0.05, 1.05)
+    ax.set_xlabel('tiempo desde la primera exploración (s)')
+    ax.set_ylabel(f'fracción con {dec["A"]}')
+    ax.set_title(f'{tag} — {(dec["regla"] or "?").upper()}')
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
+def run_cp(sessions, a):
+    """Modo percepción colectiva: muestreo por robot y, si hubo DECIDE, la
+    trayectoria de opiniones y el consenso."""
+    objects = parse_objects(a.objeto)
+    if objects is None:
+        return
+    rows, alguna = [], False
+    for tag, _pos, con in sessions:
+        if con is None:
+            continue
+        ev = load_cp(con)
+        if not ev['samples'] and not ev['decisions']:
+            continue
+        alguna = True
+        samp = cp_sampling(ev, objects)
+        dec = cp_decision(ev)
+        print_cp(tag, samp, dec, objects)
+        if a.plot and dec and dec['serie']:
+            try:
+                out = os.path.join(BASE_DIR, f'cp_{tag}.png')
+                plot_cp(tag, dec, out)
+                print(f'  figura → {out}')
+            except ImportError:
+                print('  (matplotlib no disponible — omito la figura)')
+        for rid, m in samp.items():
+            rows.append({
+                'session': tag, 'robot': rid,
+                'regla': dec['regla'] if dec else '',
+                'n_robots': len(dec['robots']) if dec else len(samp),
+                'activo_s': round(m['activo_s'], 1), 'intentos': m['intentos'],
+                'clasificadas': m['clasificadas'],
+                's_por_muestra': (round(m['s_por_muestra'], 1)
+                                  if m['s_por_muestra'] else ''),
+                'ninguno': m['clases'].get('ninguno', 0),
+                'agotadas': m['clases'].get('agotada', 0),
+                'repetidas': m['repetidas'],
+                't_consenso_s': (round(dec['t_consenso_s'], 1)
+                                 if dec and dec['t_consenso_s'] is not None else ''),
+                'op_consenso': (dec['op_consenso'] or '') if dec else '',
+                'op_final': dec['final'].get(rid, '') if dec else '',
+            })
+    if not alguna:
+        print('Sin muestras ni decisiones en la(s) sesión(es). SAMPLE y DECIDE '
+              'existen desde el 2026-11-04.')
+    if a.csv and rows:
+        cols = ['session', 'robot', 'regla', 'n_robots', 'activo_s', 'intentos',
+                'clasificadas', 's_por_muestra', 'ninguno', 'agotadas',
+                'repetidas', 't_consenso_s', 'op_consenso', 'op_final']
+        with open(a.csv, 'w', newline='') as f:
+            w = csv.DictWriter(f, fieldnames=cols)
+            w.writeheader()
+            w.writerows(rows)
+        print(f'\nMétricas de percepción colectiva exportadas a {a.csv}')
 
 
 def main():
@@ -1673,11 +2331,21 @@ def main():
                     help='chequeo rápido post-corrida: visibilidad del marker por '
                          'robot y veredicto repetir/seguir')
     ap.add_argument('--ekf', action='store_true',
-                    help='error del EKF del firmware contra el ArUco (pasivo, no '
-                         'necesita EKF_NAV activo): mediana/p95/máx por robot')
+                    help='EKF del firmware contra el ArUco (pasivo, no necesita '
+                         'EKF_NAV activo): deriva a lazo abierto por tiempo sin '
+                         'corrección, y qué pasó en cada hueco de cámara')
+    ap.add_argument('--stale-ms', type=float, default=300.0, metavar='MS',
+                    help='modo --ekf: descarta muestras del EKF más viejas que esto '
+                         'respecto de la cámara con la que se comparan (default 300)')
     ap.add_argument('--obstacle', nargs='*', metavar='X,Y',
                     help='posición(es) del obstáculo colocado (mm cámara) para el '
                          'modo --ir; sin esto, arena vacía ⇒ todo disparo = fantasma')
+    ap.add_argument('--cp', action='store_true',
+                    help='percepción colectiva: muestras de SAMPLE/DECIDE por '
+                         'robot, consenso y trayectoria de opiniones')
+    ap.add_argument('--objeto', nargs='*', metavar='COLOR:X,Y',
+                    help='objetos reales para --cp (mm cámara), ej. rojo:1200,800; '
+                         'con ellos sale la matriz de confusión por robot')
     a = ap.parse_args()
 
     sessions = find_sessions()
@@ -1713,6 +2381,10 @@ def main():
 
     if a.congregation:
         run_congregation(sessions, a)
+        return
+
+    if a.cp:
+        run_cp(sessions, a)
         return
 
     runs = []

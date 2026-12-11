@@ -87,7 +87,7 @@ SELLO = (0, 0, 320, 44)   # x, y, ancho, alto
 
 
 def morir(msg):
-    sys.exit(f'✗ {msg}')
+    sys.exit(f'Error: {msg}')
 
 
 def correr(cmd, **kw):
@@ -418,7 +418,7 @@ def listar():
             fps_real = cuadros / dur
             # '·' = hay Time_Log, el corte va a ser exacto; '~' = solo promedio.
             marca = ('·' if mapa_cuadros(ruta) else '~')
-            marca += '' if abs(fps_real - fps_dec) < 0.05 * fps_dec else ' ⚠'
+            marca += '' if abs(fps_real - fps_dec) < 0.05 * fps_dec else ' (!)'
             evs = [e for e in eventos(ruta) if 'FORMATION' in e[2]
                    or 'CONGREGATION' in e[2] or 'DISPERSE' in e[2]]
             extra = ''
@@ -431,7 +431,7 @@ def listar():
             print(f'{os.path.basename(v):<34}{cuadros:>8}{fps_dec:>7.2f}'
                   f'{"?":>9}  {"":<3} sin sesión')
     print('\n  ·  cuadro↔tiempo exacto (hay Time_Log)     ~  solo el promedio'
-          '\n  ⚠  el fps declarado miente >5%: el reloj del reproductor no sirve')
+          '\n  Aviso:  el fps declarado miente >5%: el reloj del reproductor no sirve')
 
 
 def mostrar_eventos(video, sesion_forzada):
@@ -547,14 +547,14 @@ def main():
     if a.velocidad != 1.0:
         print(f'  velocidad ×{a.velocidad:g}')
     if a.copy:
-        print('  ⚠ --copy: corta en el keyframe más cercano y deja el desfase de fps')
+        print('  Aviso: --copy: corta en el keyframe más cercano y deja el desfase de fps')
 
     recortar(video, k0, k1, fps_local, salida, fps_dec, alto,
              mitad=a.mitad, velocidad=a.velocidad, copiar=a.copy, crf=a.crf)
     t0, t1 = r0, r1
 
     mb = os.path.getsize(salida) / 1e6
-    print(f'✓ {os.path.relpath(salida, BASE)}  ({mb:.1f} MB)')
+    print(f'{os.path.relpath(salida, BASE)}  ({mb:.1f} MB)')
     if a.verificar and not a.copy:
         verificar(video, salida, t0, t1, alto, a.mitad)
 

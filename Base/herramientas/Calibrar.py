@@ -92,7 +92,7 @@ class CameraCalibrator:
             if key == ord(' ') and ret:
                 object_points.append(pattern_points)
                 image_points.append(corners)
-                print(f"✓ Imagen {len(image_points)} capturada")
+                print(f"Imagen {len(image_points)} capturada")
                 time.sleep(0.5)  # Evitar capturas duplicadas
             elif key == 27:  # ESC
                 if len(image_points) < 10:
@@ -117,17 +117,17 @@ class CameraCalibrator:
                 self.camera_matrix, self.dist_coeffs, (w, h), 1, (w, h)
             )
             
-            print("✓ Calibración completada exitosamente!")
+            print("Calibración completada exitosamente!")
             print(f"Error de reproyección RMS: {ret:.4f}")
             
             # Guardar parámetros en el formato que espera el código original
             np.savetxt('cameraMatrix.txt', self.camera_matrix)
             np.savetxt('distCoeffs.txt', self.dist_coeffs)
             
-            print("✓ Archivos guardados: cameraMatrix.txt, distCoeffs.txt")
+            print("Archivos guardados: cameraMatrix.txt, distCoeffs.txt")
             return True
         else:
-            print("❌ Error en la calibración")
+            print("Error en la calibración")
             return False
 
     def calculate_mm_pixel_ratio(self):
@@ -217,7 +217,7 @@ class CameraCalibrator:
             key = cv2.waitKey(1) & 0xFF
             if key == ord(' ') and len(points) == 2:
                 measurements.append(mm_per_pixel)
-                print(f"✓ Medición {len(measurements)}: {mm_per_pixel:.4f} mm/pixel")
+                print(f"Medición {len(measurements)}: {mm_per_pixel:.4f} mm/pixel")
                 points.clear()
                 
                 if len(measurements) >= 3:
@@ -229,7 +229,7 @@ class CameraCalibrator:
                     confirm = input("¿Aceptar este valor? (s/n): ").strip().lower()
                     if confirm == 's':
                         self.mm_pixel = avg_mm_pixel
-                        print("✓ Factor mm/pixel calculado exitosamente!")
+                        print("Factor mm/pixel calculado exitosamente!")
                         break
                     else:
                         measurements.clear()
@@ -325,15 +325,15 @@ class CameraCalibrator:
             if key == ord(' '):
                 if detected and circles is not None:
                     measurements.append(mm_per_pixel)
-                    print(f"✓ Medición {len(measurements)}: {mm_per_pixel:.4f}")
+                    print(f"Medición {len(measurements)}: {mm_per_pixel:.4f}")
                 elif len(manual_points) == 2:
                     measurements.append(mm_per_pixel)
-                    print(f"✓ Medición manual {len(measurements)}: {mm_per_pixel:.4f}")
+                    print(f"Medición manual {len(measurements)}: {mm_per_pixel:.4f}")
                     manual_points.clear()
                 
                 if len(measurements) >= 2:
                     self.mm_pixel = np.mean(measurements)
-                    print(f"✓ Factor promedio: {self.mm_pixel:.4f}")
+                    print(f"Factor promedio: {self.mm_pixel:.4f}")
                     break
                     
             elif key == ord('m'):
@@ -448,7 +448,7 @@ class CameraCalibrator:
     def update_config_file(self, config_path='configSystem.json'):
         """Actualiza el archivo de configuración con los nuevos parámetros"""
         if self.mm_pixel is None:
-            print("❌ No hay factor mm/pixel calculado")
+            print("Error: No hay factor mm/pixel calculado")
             return False
             
         try:
@@ -469,12 +469,12 @@ class CameraCalibrator:
             with open(config_path, 'w') as f:
                 json.dump(config, f, indent=4)
             
-            print(f"✓ Configuración actualizada en {config_path}")
-            print(f"✓ mmPixel: {mm_pixel_fraction} ({self.mm_pixel:.4f})")
+            print(f"Configuración actualizada en {config_path}")
+            print(f"mmPixel: {mm_pixel_fraction} ({self.mm_pixel:.4f})")
             return True
             
         except Exception as e:
-            print(f"❌ Error actualizando configuración: {e}")
+            print(f"Error actualizando configuración: {e}")
             return False
 
     def find_simple_fraction(self, decimal_value):
@@ -499,12 +499,12 @@ class CameraCalibrator:
             
             # 2. Calibrar parámetros intrínsecos
             if not self.calibrate_intrinsics():
-                print("❌ Fallo en calibración intrínseca")
+                print("Error: Fallo en calibración intrínseca")
                 return False
             
             # 3. Calcular factor mm/pixel
             if not self.calculate_mm_pixel_ratio():
-                print("❌ Fallo en cálculo de mm/pixel")
+                print("Error: Fallo en cálculo de mm/pixel")
                 return False
             
             # 4. Actualizar configuración
@@ -515,7 +515,7 @@ class CameraCalibrator:
             if input().lower().startswith('y'):
                 self.test_measurements()
             
-            print("\n✓ ¡Calibración completa exitosa!")
+            print("\n¡Calibración completa exitosa!")
             print("\nArchivos generados:")
             print("- cameraMatrix.txt")
             print("- distCoeffs.txt") 
@@ -524,7 +524,7 @@ class CameraCalibrator:
             return True
             
         except Exception as e:
-            print(f"❌ Error durante calibración: {e}")
+            print(f"Error durante calibración: {e}")
             return False
         finally:
             if self.camera:
@@ -566,7 +566,7 @@ def main():
                         calibrator.camera_matrix, calibrator.dist_coeffs, (w, h), 1, (w, h)
                     )
                 except:
-                    print("⚠️  No se encontraron parámetros de calibración previos")
+                    print("Aviso:  No se encontraron parámetros de calibración previos")
                 calibrator.calculate_mm_pixel_ratio()
             elif choice == '4':
                 calibrator.setup_camera()
@@ -584,18 +584,18 @@ def main():
                         num, den = map(float, mm_pixel_str.split('/'))
                         calibrator.mm_pixel = num / den
                 except Exception as e:
-                    print(f"⚠️  Error cargando parámetros: {e}")
+                    print(f"Aviso:  Error cargando parámetros: {e}")
                     calibrator.mm_pixel = 0.0005  # Valor por defecto
                 calibrator.test_measurements()
             elif choice == '5':
                 break
             else:
-                print("❌ Opción inválida")
+                print("Error: Opción inválida")
                 
         except KeyboardInterrupt:
-            print("\n⚠️  Calibración interrumpida por el usuario")
+            print("\nAviso:  Calibración interrumpida por el usuario")
         except Exception as e:
-            print(f"❌ Error: {e}")
+            print(f"Error: {e}")
         finally:
             if calibrator.camera:
                 calibrator.camera.release()

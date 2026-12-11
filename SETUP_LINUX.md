@@ -99,6 +99,12 @@ Basándote en la salida del script de diagnóstico:
 
 **Nota**: Si omites `camera_index`, el sistema auto-detectará la primera cámara disponible.
 
+**Red por cable o por WiFi**: con `"network_interface": "enp3s0"` (o `"wlan0"`) la Base
+toma la IP y el broadcast de esa interfaz al arrancar, y `base_ip`/`broadcast_ip` quedan
+de respaldo. La laptop tiene que estar en la red Atta-Bot por **una sola** interfaz: si
+el cable y el WiFi están los dos en 192.168.1.x, el broadcast sale por la otra y los
+robots contestan donde la Base no escucha (la Base lo avisa al arrancar).
+
 ---
 
 ## 🔧 Solución de Problemas Comunes

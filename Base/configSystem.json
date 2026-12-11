@@ -2,15 +2,19 @@
         "vision_system": {
                 "camera_index": 2,
                 "camera_resolution": "1280x720",
-                "debug_resolution": "640x360",
+                "debug_resolution": "1280x720",
                 "path_cameraMatrix": "cameraMatrix.txt",
                 "path_distance": "dist.txt",
                 "mmPixel": "39/23",
                 "frame_processing_interval": 0.045,
-                "marker_size_mm": 100,
+                "marker_size_mm": 76,
+                "reference_marker_size_mm": 100,
+                "_comment_marker_size": "Lado del cuadrado negro, sin margen blanco. marker_size_mm = tapas de los robots (76 desde 05-11); reference_marker_size_mm = el marker de referencia (el 0 impreso de 100). Si falta, se usa marker_size_mm.",
                 "origin_x_mm": -1257.7,
                 "origin_y_mm": -341.6,
                 "reference_marker_id": "0",
+                "_comment_origin_offset": "Posicion del marker de referencia dentro del sistema de coordenadas publicado, en mm. Con [0,0] el marker ES el origen. Sirve para poder ponerlo donde la camara lo ve mejor (cerca del centro optico) sin mover el (0,0) del escenario: ahi se pone la distancia medida con cinta desde la esquina que se quiera llamar (0,0) hasta el marker.",
+                "origin_offset_mm": [0, 0],
                 "camera_controls": {
                         "focus": 0,
                         "exposure": 250
@@ -22,6 +26,8 @@
                         2400,
                         1750
                 ],
+                "_comment_search_zone": "Zona de busqueda (x0, y0, x1, y1 en mm) que la Base manda con SEARCH_OBJECT y BUSCAR: lo que la camara ve, medido el 30-10 con Atta_1 en las esquinas visibles. Sin esta clave va la arena con 150 mm de margen.",
+                "search_zone_mm": [-10, 55, 2290, 1565],
                 "presets": {
                         "4": [
                                 2400,
@@ -41,7 +47,7 @@
                 "mm_per_px": 2.0
         },
         "udp_communication": {
-                "base_ip": "192.168.1.119",
+                "base_ip": "192.168.1.10",
                 "broadcast_ip": "192.168.1.255",
                 "port": 6060,
                 "network_interface": "wlan0",
@@ -56,27 +62,22 @@
         "robots": {
                 "0": {
                         "name": "Atta_0"
-                        
                 },
                 "1": {
                         "name": "Atta_1",
                         "ip": "192.168.1.101"
-                        
                 },
                 "2": {
                         "name": "Atta_2",
                         "ip": "192.168.1.102"
-                        
                 },
                 "3": {
                         "name": "Atta_3",
                         "ip": "192.168.1.103"
-                        
-                        
                 },
                 "4": {
                         "name": "Atta_4",
-                        "ip": "192.168.1.106"
+                        "ip": "192.168.1.104"
                 },
                 "5": {
                         "name": "Atta_5",
@@ -84,19 +85,25 @@
                 },
                 "6": {
                         "name": "Atta_6",
-                        "ip": "192.168.1.104"
+                        "ip": "192.168.1.106"
                 },
                 "7": {
-                        "name": "Atta_7"
+                        "name": "Atta_7",
+                        "ip": "192.168.1.107"
                 },
                 "8": {
-                        "name": "Atta_8"
+                        "name": "Atta_8",
+                        "marker_id": "11",
+                        "ip": "192.168.1.108"
                 },
                 "9": {
-                        "name": "Atta_9"
+                        "name": "Atta_9",
+                        "marker_id": "13",
+                        "ip": "192.168.1.109"
                 },
                 "10": {
-                        "name": "Atta_10"
+                        "name": "Atta_10",
+                        "ip": "192.168.1.110"
                 }
         }
 }
